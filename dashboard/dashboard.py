@@ -36,6 +36,7 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.parse
 
 import gi
 
@@ -50,6 +51,11 @@ OUTPUT = os.environ.get("DASHBOARD_OUTPUT", "eDP")
 WALLPAPER = f"{HOME}/.config/i3/duneworm.jpg"
 AUDIO_SWITCH = f"{HOME}/.config/rofi/scripts/audio-switch.sh"
 BT_HEADPHONES = f"{HOME}/.config/polybar/polybar-scripts/bluetooth-click.sh"
+OMNITOOLS = f"{HOME}/.config/rofi/scripts/omnitools.sh"  # local OmniTools fork
+QUICK_TOOLS = (("Compress PDF", "pdf/compress-pdf"), ("Merge PDF", "pdf/merge-pdf"),
+               ("Trim video", "video/trim"), ("Resize image", "image-generic/resize"))
+TRANSCRIBE = f"{HOME}/.local/bin/transcribe"  # local Whisper; picks a file itself
+TRANSCRIBE_WORDS = ("transcri", "voice", "speech", "audio to text", "dictat")
 NET_MENU = f"{HOME}/.local/bin/networkmanager_dmenu"
 BAR_HEIGHT = 34  # polybar, bottom of the screen
 DASH_WS = "0"    # the dashboard's own workspace (i3: $mod+0); no apps allowed there
@@ -57,7 +63,7 @@ DASH_WS = "0"    # the dashboard's own workspace (i3: $mod+0); no apps allowed t
 FORCE_VISIBLE = os.environ.get("DASHBOARD_FORCE_VISIBLE") == "1"
 FAST = os.environ.get("DASHBOARD_FAST") == "1"
 PREVIEW = os.environ.get("DASHBOARD_PREVIEW") == "1"  # e.g. under xvfb-run for screenshots
-EVERY = {"system": 2, "net": 1, "services": 10, "toggles": 5, "agents": 3, "servers": 5, "hogs": 5}
+EVERY = {"system": 2, "net": 1, "services": 10, "toggles": 5, "agents": 3, "servers": 5, "hogs": 5, "print": 5}
 if FAST:
     EVERY = {k: 0.2 for k in EVERY}
 
@@ -85,6 +91,31 @@ def save_seen_projects(seen):
             json.dump(seen, f, indent=1)
     except OSError:
         pass
+# Plain (non-Supabase) containers from either Docker, keyed "system/<name>" or
+# "rootless/<name>"; remembered so stopped ones keep a ▶ row.
+CONTAINERS_SEEN = f"{HOME}/.cache/dashboard/containers.json"
+
+
+def load_seen_containers():
+    try:
+        with open(CONTAINERS_SEEN) as f:
+            return list(json.load(f))
+    except (OSError, ValueError):
+        return []
+
+
+def save_seen_containers(names):
+    try:
+        os.makedirs(os.path.dirname(CONTAINERS_SEEN), exist_ok=True)
+        with open(CONTAINERS_SEEN, "w") as f:
+            json.dump(sorted(names), f, indent=1)
+    except OSError:
+        pass
+
+
+DEADLINE_SH = f"{HOME}/.config/rofi/scripts/deadline.sh"
+DEADLINES = f"{HOME}/.local/share/deadlines/list"  # "unix-time<TAB>name" lines, owned by deadline.sh
+
 POSTGRES = [
     (f"Postgres {p.split('/')[-2]}", f"postgresql@{p.split('/')[-2]}-{p.split('/')[-1]}.service")
     for p in sorted(glob.glob("/etc/postgresql/*/*"))
@@ -94,7 +125,7 @@ POSTGRES = [
 C = {
     "fg": "#ececef", "dim": "#8b8b94", "green": "#6fdc9b", "orange": "#f4b860",
     "red": "#f47174", "blue": "#8ab4f8", "track": "#2e2e33", "tile": "#18181b",
-    "canvas": "#0c0c0e",
+    "canvas": "#0c0c0e", "bar": "#a1a1aa",
 }
 MB = 1048576
 
@@ -108,7 +139,7 @@ G = {
     "wifi": "network-wireless-signal-excellent-symbolic", "wifi_off": "network-wireless-disabled-symbolic",
     "bt": "bluetooth-active-symbolic", "bt_off": "bluetooth-disabled-symbolic",
     "bell_off": "notifications-disabled-symbolic", "bell": "preferences-system-notifications-symbolic",
-    "headphones": "audio-headphones-symbolic",
+    "headphones": "audio-headphones-symbolic", "speakers": "audio-speakers-symbolic",
 }
 
 
@@ -437,6 +468,42 @@ def meminfo():
     return info
 
 
+def _hwmon(name):
+    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+        try:
+            if open(f"{d}/name").read().strip() == name:
+                return d
+        except OSError:
+            pass
+    return None
+
+
+def _read_int(path):
+    try:
+        return int(open(path).read())
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+class Sensors:
+    """CPU temperature (k10temp Tctl, else coretemp) and fan speed (dell_smm),
+    read straight from /sys. Paths are found once."""
+
+    def __init__(self):
+        cpu = _hwmon("k10temp") or _hwmon("coretemp")
+        self.temp = f"{cpu}/temp1_input" if cpu else None
+        fan = _hwmon("dell_smm")
+        self.fan = f"{fan}/fan1_input" if fan else None
+        self.fan_max = (_read_int(f"{fan}/fan1_max") if fan else None) or 5000
+
+    def temp_c(self):
+        v = _read_int(self.temp)
+        return None if v is None else v / 1000
+
+    def fan_rpm(self):
+        return _read_int(self.fan)
+
+
 class CpuSampler:
     def __init__(self):
         self.prev = self._read()
@@ -528,9 +595,14 @@ def local_ip():
         return "—"
 
 
-def container_mb(cid):
+SYSTEM_DOCKER = "unix:///var/run/docker.sock"
+ROOTLESS_DOCKER = f"unix:///run/user/{os.getuid()}/docker.sock"
+
+
+def container_mb(cid, rootless=False):
     """Like `docker stats`: cgroup usage minus reclaimable file cache."""
-    base = f"/sys/fs/cgroup/system.slice/docker-{cid}.scope"
+    base = (f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/user.slice/docker-{cid}.scope"
+            if rootless else f"/sys/fs/cgroup/system.slice/docker-{cid}.scope")
     try:
         with open(f"{base}/memory.current") as f:
             cur = int(f.read())
@@ -549,16 +621,27 @@ def services_snapshot():
         kv = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
         mem = kv.get("MemoryCurrent", "")
         state[kv.get("Id")] = (kv.get("ActiveState") == "active", int(mem) / MB if mem.isdigit() else 0.0)
-    supabase = {}
-    if state.get("docker.service", (False,))[0]:
-        out = run("docker", "ps", "--no-trunc", "--format",
-                  '{{.ID}}\t{{.Label "com.supabase.cli.project"}}\t{{.Label "com.supabase.cli.workdir"}}')
+    kv = dict(l.split("=", 1) for l in run("systemctl", "--user", "show", "-p", "ActiveState,MemoryCurrent",
+                                            "docker.service").splitlines() if "=" in l)
+    mem = kv.get("MemoryCurrent", "")
+    state["rootless"] = (kv.get("ActiveState") == "active", int(mem) / MB if mem.isdigit() else 0.0)
+    supabase, containers = {}, {}  # containers: "system/<name>" | "rootless/<name>" -> (running, MB)
+    for host, rootless, key in ((SYSTEM_DOCKER, False, "docker.service"), (ROOTLESS_DOCKER, True, "rootless")):
+        if not state.get(key, (False,))[0]:
+            continue
+        out = run("docker", "-H", host, "ps", "-a", "--no-trunc", "--format",
+                  '{{.ID}}\t{{.State}}\t{{.Names}}\t{{.Label "com.supabase.cli.project"}}\t{{.Label "com.supabase.cli.workdir"}}')
         for line in out.splitlines():
-            cid, proj, workdir = (line.split("\t") + ["", ""])[:3]
+            cid, st, name, proj, workdir = (line.split("\t") + [""] * 4)[:5]
+            running = st == "running"
             if proj:
-                mb, wd = supabase.get(proj, (0.0, ""))
-                supabase[proj] = (mb + container_mb(cid), wd or workdir)
-    return state, supabase
+                if running:
+                    mb, wd = supabase.get(proj, (0.0, ""))
+                    supabase[proj] = (mb + container_mb(cid, rootless), wd or workdir)
+            else:
+                containers[f"{'rootless' if rootless else 'system'}/{name}"] = (
+                    running, container_mb(cid, rootless) if running else 0.0)
+    return state, supabase, containers
 
 
 # AI coding agents, by process name (comm). Shown in the Agents tile.
@@ -606,6 +689,9 @@ def memory_hogs(n=5):
             except OSError:
                 name = comm
         name = os.path.basename(name).removesuffix("-bin").removesuffix(".exe")
+        if re.fullmatch(r"[\d.]+", name):  # versioned binary: the process name says what it is
+            name = comm
+        name = AGENTS.get(name, name)  # same names as the Agents tile
         try:
             with open(f"/proc/{pid}/smaps_rollup") as f:
                 rss = next(int(l.split()[1]) * 1024 for l in f if l.startswith("Pss:"))
@@ -614,6 +700,33 @@ def memory_hogs(n=5):
         apps[name] += rss
         pids[name].append((pid, start))
     return [(name, b / MB, pids[name]) for name, b in apps.most_common(n)]
+
+
+def print_queue():
+    """Pending CUPS jobs, oldest first: [{id, printer, title, size, active, problem}]."""
+    printers = {}  # printer -> problem text ("" when fine)
+    lines = run("lpstat", "-p").splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("printer "):
+            name = line.split()[1]
+            reason = lines[i + 1].strip() if i + 1 < len(lines) and lines[i + 1].startswith("\t") else ""
+            printers[name] = (reason or "disabled") if " disabled " in line \
+                else reason if "Unable" in reason or "offline" in reason.lower() else ""
+    where = {}  # job number -> (job id, printer)
+    for line in run("lpstat", "-o").splitlines():
+        jid = line.split()[0] if line.strip() else ""
+        printer, _, num = jid.rpartition("-")
+        if num.isdigit():
+            where[num] = (jid, printer)
+    jobs = []
+    for line in run("lpq", "-a").splitlines()[1:]:
+        m = re.match(r"(\S+)\s+\S+\s+(\d+)\s+(.*?)\s+(\d+) bytes$", line)
+        if m and m[2] in where:
+            jid, printer = where[m[2]]
+            jobs.append({"id": jid, "printer": printer, "title": m[3] or "Untitled",
+                         "size": int(m[4]), "active": m[1] == "active",
+                         "problem": printers.get(printer, "")})
+    return jobs
 
 
 def age_text(seconds):
@@ -958,7 +1071,8 @@ class Meter(Gtk.Box):
         w, h = area.get_allocated_width(), area.get_allocated_height()
         n = max(1, (w + self.GAP) // (self.SEG + self.GAP))
         lit = round(self.frac * n)
-        hot = C["green"] if self.frac < 0.6 else C["orange"] if self.frac < 0.85 else C["red"]
+        # Calm by default; colour only when something needs attention.
+        hot = C["bar"] if self.frac < 0.7 else C["orange"] if self.frac < 0.85 else C["red"]
         for i in range(n):
             cr.set_source_rgb(*rgb(hot if i < lit else C["track"]))
             rounded_rect(cr, i * (self.SEG + self.GAP), 0, self.SEG, h, 2)
@@ -979,7 +1093,9 @@ class Row(Gtk.Button):
         self.dot.set_valign(Gtk.Align.CENTER)
         self.value = label("", "num", xalign=1.0)
         box.pack_start(self.dot, False, False, 0)
-        box.pack_start(label(name, "row-name"), True, True, 0)
+        name_lbl = label(name, "row-name")
+        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)  # long names mustn't widen the tile
+        box.pack_start(name_lbl, True, True, 0)
         box.pack_end(self.value, False, False, 0)
         self.add(box)
         self.state = "off"
@@ -1000,20 +1116,23 @@ class KillRow(Gtk.Box):
     """A Row plus a ✕ stop button. First click arms it (red), a second click
     within 3 s stops the process, so nothing dies by accident."""
 
-    def __init__(self, name, on_open, on_kill):
+    def __init__(self, name, on_open, on_kill, verb="Stop", doing="stopping…"):
         super().__init__(spacing=6)
+        css(self, "with-btn")
+        self.verb, self.doing = verb, doing
         self.row = Row(name, on_open)
         self.pack_start(self.row, True, True, 0)
         self.kill = css(Gtk.Button(), "kill")
         self.kill.set_relief(Gtk.ReliefStyle.NONE)
         self.kill.set_valign(Gtk.Align.CENTER)
         inner = Gtk.Box(spacing=6)
+        inner.set_halign(Gtk.Align.CENTER)  # small ▶ must sit centred in the fixed-size button
         inner.pack_start(icon("window-close-symbolic", 14), False, False, 0)
-        self.kill_lbl = label("Stop?", "kill-label")  # shown only while armed
+        self.kill_lbl = label(f"{verb}?", "kill-label")  # shown only while armed
         self.kill_lbl.set_no_show_all(True)
         inner.pack_start(self.kill_lbl, False, False, 0)
         self.kill.add(inner)
-        self.kill.set_tooltip_text("Stop")
+        self.kill.set_tooltip_text(verb)
         self.kill.connect("clicked", self._clicked)
         self.pack_end(self.kill, False, False, 0)
         self.on_kill, self.armed = on_kill, 0
@@ -1022,20 +1141,20 @@ class KillRow(Gtk.Box):
         if not self.armed:
             set_class(self.kill, "armed", True)
             self.kill_lbl.show()
-            self.kill.set_tooltip_text("Click again to stop")
+            self.kill.set_tooltip_text(f"Click again to {self.verb.lower()}")
             self.armed = GLib.timeout_add(3000, self._disarm)
             return
         GLib.source_remove(self.armed)
         self._disarm()
         self.kill.set_sensitive(False)
-        self.row.show_state("busy", "stopping…")
+        self.row.show_state("busy", self.doing)
         self.on_kill()
 
     def _disarm(self):
         self.armed = 0
         set_class(self.kill, "armed", False)
         self.kill_lbl.hide()
-        self.kill.set_tooltip_text("Stop")
+        self.kill.set_tooltip_text(self.verb)
         return False
 
     def show_state(self, state, value):
@@ -1043,67 +1162,100 @@ class KillRow(Gtk.Box):
             self.row.show_state(state, value)
 
 
-class ServiceRow(Row):
-    """Row that starts/stops something slow in the background."""
+class ServiceRow(Gtk.Box):
+    """Row that starts/stops something slow in the background. Same look as
+    KillRow: a side button that is ▶ when off and ✕ when on; stopping needs a
+    second click within 3 s. Clicking the row itself does the same."""
 
     def __init__(self, dash, name, start, stop):
-        super().__init__(name, self._toggle)
+        super().__init__(spacing=6)
+        css(self, "with-btn")
         self.dash, self.name, self.start, self.stop = dash, name, start, stop
         self.busy = self.on = False
-        self.armed, self.last = 0, ("off", "")
+        self.armed = 0
+        self.row = Row(name, self._clicked)
+        self.pack_start(self.row, True, True, 0)
+        self.btn = css(Gtk.Button(), "kill")
+        self.btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.btn.set_valign(Gtk.Align.CENTER)
+        inner = Gtk.Box(spacing=6)
+        inner.set_halign(Gtk.Align.CENTER)  # small ▶ must sit centred in the fixed-size button
+        self.img = icon("media-playback-start-symbolic", 10)
+        inner.pack_start(self.img, False, False, 0)
+        self.btn_lbl = label("Stop?", "kill-label")  # shown only while armed
+        self.btn_lbl.set_no_show_all(True)
+        inner.pack_start(self.btn_lbl, False, False, 0)
+        self.btn.add(inner)
+        self.btn.connect("clicked", lambda *_: self._clicked())
+        self.pack_end(self.btn, False, False, 0)
+        self._sync_btn()
+
+    def _sync_btn(self):
+        self.img.set_from_icon_name("window-close-symbolic" if self.on else "media-playback-start-symbolic",
+                                    Gtk.IconSize.BUTTON)
+        self.img.set_pixel_size(14 if self.on else 10)  # ✕ fills 1/2 of its box, ▶ 3/4: match drawn size
+        if not self.armed:
+            self.btn.set_tooltip_text("Stop" if self.on else "Start")
 
     def _disarm(self):
         self.armed = 0
-        Row.show_state(self, *self.last)
+        set_class(self.btn, "armed", False)
+        self.btn_lbl.hide()
+        self._sync_btn()
         return False
 
-    def show_state(self, state, value):
-        if state not in ("alert", "busy"):
-            self.last = (state, value)
-        if not self.armed or state == "alert":
-            super().show_state(state, value)
-
-    def _toggle(self):
+    def _clicked(self):
         if self.busy:
             return
         if self.on and not self.armed:  # stopping takes a second click
+            set_class(self.btn, "armed", True)
+            self.btn_lbl.show()
+            self.btn.set_tooltip_text("Click again to stop")
             self.armed = GLib.timeout_add(3000, self._disarm)
-            self.show_state("alert", "click again to stop")
             return
         if self.armed:
             GLib.source_remove(self.armed)
-            self.armed = 0
+            self._disarm()
         self.busy, want = True, not self.on
-        self.show_state("busy", "starting…" if want else "stopping…")
+        self.btn.set_sensitive(False)
+        self.row.show_state("busy", "starting…" if want else "stopping…")
         action = self.start if want else self.stop
 
         def done(success):
             self.busy = False
+            self.btn.set_sensitive(True)
             notify(self.name, ("Started" if want else "Stopped") if success else "Failed — see journal")
             self.dash.services.kick()
         Job(action, done).kick()
 
     def update(self, on, value):
-        self.on = on
+        if on != self.on:
+            self.on = on
+            self._sync_btn()
         if not self.busy:
-            self.show_state("on" if on else "off", value)
+            self.row.show_state("on" if on else "off", value)
 
 
 class ToggleTile(Gtk.Button):
-    """Square quick-toggle: big glyph, name, state. Solid accent when on."""
+    """Quick toggle: glyph, name, state. Tinted accent when on."""
 
     def __init__(self, name, glyph_on, glyph_off, on_click):
         super().__init__()
         css(self, "toggle")
         self.set_relief(Gtk.ReliefStyle.NONE)
         self.glyphs = (glyph_on, glyph_off)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        self.glyph = icon(glyph_off, 22, "toggle-glyph")
-        self.glyph.set_halign(Gtk.Align.START)
-        self.state_lbl = label("", "toggle-state")
+        box = Gtk.Box(spacing=12)
+        self.glyph = icon(glyph_off, 18, "toggle-glyph")
         box.pack_start(self.glyph, False, False, 0)
-        box.pack_end(self.state_lbl, False, False, 0)
-        box.pack_end(label(name, "toggle-name"), False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        text.set_valign(Gtk.Align.CENTER)
+        name_lbl = label(name, "toggle-name")
+        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self.state_lbl = label("", "toggle-state")
+        self.state_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        text.pack_start(name_lbl, False, False, 0)
+        text.pack_start(self.state_lbl, False, False, 0)
+        box.pack_start(text, True, True, 0)
         self.add(box)
         self.on = False
         self.connect("clicked", lambda *_: on_click())
@@ -1361,16 +1513,24 @@ class Dashboard(Gtk.Window):
         grid.set_margin_end(10)
         grid.set_margin_bottom(10)  # i3 already keeps the window above polybar
         place = lambda w, c, r, cw, rh: grid.attach(w, c, r, cw, rh)
-        place(self._build_art(), 0, 0, 7, 3)
-        place(self._build_agents(), 0, 3, 7, 1)
-        place(self._build_clock(), 7, 0, 3, 2)
-        place(self._build_system(), 10, 0, 2, 2)
-        place(self._build_network(), 7, 2, 5, 1)
-        place(self._build_servers(), 7, 3, 5, 1)
-        place(self._build_services(), 0, 4, 4, 2)
-        place(self._build_audio(), 4, 4, 3, 2)
-        place(self._build_controls(), 7, 4, 5, 2)
-        self.add(grid)
+        # Left: art (hero) over everything that's running. Right: clock,
+        # system, controls. Six tiles, one accent colour.
+        place(self._build_art(), 0, 0, 7, 6)
+        place(self._build_running(), 0, 6, 7, 6)
+        place(self._build_clock(), 7, 0, 5, 4)
+        place(self._build_system(), 7, 4, 5, 3)
+        place(self._build_controls(), 7, 7, 5, 5)
+        # A scrim dims everything while an audio dropdown is open, so the
+        # list is the only thing in focus (popovers draw above it).
+        overlay = Gtk.Overlay()
+        overlay.add(grid)
+        self.scrim = css(Gtk.Box(), "scrim")
+        self.scrim.set_no_show_all(True)
+        overlay.add_overlay(self.scrim)
+        for _val, _lst, pop in self.pickers.values():
+            pop.connect("show", lambda *_: self.scrim.show())
+            pop.connect("closed", lambda *_: self.scrim.hide())
+        self.add(overlay)
 
         self.services = Job(services_snapshot, self._apply_services)
         self.toggles = Job(toggles_snapshot, self._apply_toggles)
@@ -1381,9 +1541,11 @@ class Dashboard(Gtk.Window):
             Every(EVERY["net"], self._refresh_net),
             Every(EVERY["services"], self.services.kick),
             Every(EVERY["toggles"], self.toggles.kick),
+            Every(EVERY["toggles"], self._update_deadline),  # picks up $mod+t changes quickly
             Every(EVERY["agents"], self.agents_job.kick),
             Every(EVERY["servers"], self.servers_job.kick),
             Every(EVERY["hogs"], lambda: self.tab == "hogs" and self.hogs_job.kick()),
+            Every(EVERY["print"], lambda: self.tab == "print" and self.print_job.kick()),
         ]
         self.clock_id = 0
         self.visible = False
@@ -1429,7 +1591,36 @@ class Dashboard(Gtk.Window):
         cap.pack_start(self.uptime_lbl, False, False, 0)
         cap.pack_start(label(os_name(), "caption-sub"), False, False, 0)
         overlay.add_overlay(cap)
+        overlay.add_overlay(self._build_tools())
         return overlay
+
+    def _build_tools(self):
+        # OmniTools card: Enter searches its home page, chips open a tool directly
+        card = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10), "caption", "tools-card")
+        card.set_valign(Gtk.Align.END)
+        card.set_halign(Gtk.Align.END)
+        search = css(Gtk.Entry(placeholder_text="Find a tool: compress pdf, transcribe…"), "tools-search")
+        search.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic")
+        search.connect("activate", self._search_tools)
+        card.pack_start(search, False, False, 0)
+        chips = Gtk.Box(spacing=8)
+        for text, path in QUICK_TOOLS:
+            b = css(Gtk.Button(label=text), "chip")
+            b.connect("clicked", lambda _b, p=path: spawn(OMNITOOLS, p))
+            chips.pack_start(b, False, False, 0)
+        b = css(Gtk.Button(label="Transcribe"), "chip")
+        b.connect("clicked", lambda _b: spawn(TRANSCRIBE))
+        chips.pack_start(b, False, False, 0)
+        card.pack_start(chips, False, False, 0)
+        return card
+
+    def _search_tools(self, entry):
+        query = entry.get_text().strip()
+        entry.set_text("")
+        if any(w in query.lower() for w in TRANSCRIBE_WORDS):
+            spawn(TRANSCRIBE)  # not an OmniTools page
+            return
+        spawn(OMNITOOLS, "?q=" + urllib.parse.quote(query) if query else "")
 
     def _draw_art(self, area, cr):
         w, h = area.get_allocated_width(), area.get_allocated_height()
@@ -1461,6 +1652,14 @@ class Dashboard(Gtk.Window):
         self.date_lbl = label("", "date")
         t.pack_start(self.time_lbl, False, False, 0)
         t.pack_start(self.date_lbl, False, False, 0)
+        # Nearest deadline (rofi/scripts/deadline.sh owns the list)
+        self.deadline_btn = css(Gtk.Button(), "deadline")
+        self.deadline_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.deadline_btn.set_halign(Gtk.Align.START)
+        self.deadline_lbl = label("", "deadline-text")
+        self.deadline_btn.add(self.deadline_lbl)
+        self.deadline_btn.connect("clicked", lambda *_: spawn(DEADLINE_SH))
+        t.pack_start(self.deadline_btn, False, False, 0)
         self.week = css(Gtk.Grid(column_homogeneous=True), "week")
         self.week.set_valign(Gtk.Align.END)
         t.pack_end(self.week, True, True, 0)
@@ -1475,10 +1674,41 @@ class Dashboard(Gtk.Window):
             self.week_day = now.tm_yday
             self._build_week(now)
         self.uptime_lbl.set_text(uptime_text())
+        self._update_deadline()
         if self.clock_id:
             GLib.source_remove(self.clock_id)
         self.clock_id = GLib.timeout_add((60 - now.tm_sec) * 1000 + 50, self._clock_timer)
         return False
+
+    def _update_deadline(self):
+        now, items = time.time(), []
+        try:
+            with open(DEADLINES) as f:
+                for line in f:
+                    when, _, name = line.rstrip("\n").partition("\t")
+                    if when.isdigit() and int(when) >= now - 3600:  # same 1 h grace as deadline.sh
+                        items.append((int(when), name))
+        except OSError:
+            pass
+        items.sort()
+        for c in ("soon", "urgent", "unset"):
+            set_class(self.deadline_btn, c, False)
+        if not items:
+            self.deadline_lbl.set_text("+ Add a deadline")
+            self.deadline_btn.set_tooltip_text("$mod+t")
+            set_class(self.deadline_btn, "unset", True)
+            return
+        when, name = items[0]
+        left = when - now
+        m = max(0, int(left)) // 60
+        d, h, m = m // 1440, m % 1440 // 60, m % 60
+        more = f"  +{len(items) - 1}" if len(items) > 1 else ""
+        self.deadline_lbl.set_text(f"{name}: time's up{more}" if left <= 0 else
+                                   f"{name} in " + (f"{d}d {h}h" if d else f"{h}h {m}m" if h else f"{m}m") + more)
+        self.deadline_btn.set_tooltip_text("\n".join(
+            f"{n} · {time.strftime('%a %-d %b, %H:%M', time.localtime(w))}" for w, n in items) + "\n\n$mod+t to add or remove")
+        if left <= 7200:
+            set_class(self.deadline_btn, "urgent" if left <= 1800 else "soon", True)
 
     def _clock_timer(self):
         self.clock_id = 0
@@ -1504,12 +1734,15 @@ class Dashboard(Gtk.Window):
     # system -------------------------------------------------------------------
     def _build_system(self):
         t = tile("System")
-        self.meters = {k: Meter(k) for k in ("CPU", "Memory", "Swap", "Disk")}
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        box.set_valign(Gtk.Align.CENTER)
-        for m in self.meters.values():
-            box.pack_start(m, False, False, 0)
-        t.pack_start(box, True, True, 0)
+        self.sensors = Sensors()
+        self.meters = {k: Meter(k) for k in ("CPU", "Memory", "Swap", "Temperature", "Fan")}
+        grid = Gtk.Grid(column_homogeneous=True, column_spacing=36, row_spacing=18)
+        grid.set_valign(Gtk.Align.CENTER)
+        grid.set_vexpand(True)
+        for i, m in enumerate(self.meters.values()):
+            grid.attach(m, i % 2, i // 2, 1, 1)
+        grid.attach(self._build_network(), 1, 2, 1, 1)
+        t.pack_start(grid, True, True, 0)
         return t
 
     def _refresh_system(self):
@@ -1521,49 +1754,54 @@ class Dashboard(Gtk.Window):
         sw = mi["SwapTotal"] - mi["SwapFree"]
         self.meters["Swap"].set(sw / mi["SwapTotal"] if mi["SwapTotal"] else 0,
                                 f"{sw / 1024:.1f} / {mi['SwapTotal'] / 1024:.0f} GB")
-        du = shutil.disk_usage("/")
-        self.meters["Disk"].set(du.used / du.total, f"{du.free / 2**30:.0f} GB free")
+        c = self.sensors.temp_c()
+        self.meters["Temperature"].set(0 if c is None else (c - 30) / 65, "—" if c is None else f"{c:.0f} °C")
+        rpm = self.sensors.fan_rpm()
+        self.meters["Fan"].set(0 if rpm is None else rpm / self.sensors.fan_max,
+                               "—" if rpm is None else "off" if rpm == 0 else f"{rpm:,} rpm")
         if not self.dragging_brightness:
             self._show_brightness(self.backlight.pct())
 
     # network ------------------------------------------------------------------
     def _build_network(self):
-        """Compact, one row: name + address | live graph | down/up rates."""
-        menu = css(Gtk.Button(label="Networks…"), "link")
-        menu.set_relief(Gtk.ReliefStyle.NONE)
-        menu.connect("clicked", lambda *_: spawn(NET_MENU))
-        t = css(tile("Network", menu), "compact")
-        body = Gtk.Box(spacing=24)
-        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        left.set_valign(Gtk.Align.CENTER)
-        self.ssid_lbl = label("—", "ssid")
+        """Network as one more meter cell: SSID · rates, with a live graph
+        instead of a bar. Click opens the network menu; hover shows details."""
+        btn = css(Gtk.Button(), "netcell")
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.connect("clicked", lambda *_: spawn(NET_MENU))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        top = Gtk.Box(spacing=8)
+        self.ssid_lbl = label("—", "meter-name")
         self.ssid_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        self.ssid_lbl.set_max_width_chars(18)
-        self.net_sub = label("", "sub")
-        left.pack_start(self.ssid_lbl, False, False, 0)
-        left.pack_start(self.net_sub, False, False, 0)
-        body.pack_start(left, False, False, 0)
+        top.pack_start(self.ssid_lbl, True, True, 0)
+        self.rate_lbl = label("", "num", xalign=1.0)
+        top.pack_end(self.rate_lbl, False, False, 0)
+        box.pack_start(top, False, False, 0)
         self.spark = Gtk.DrawingArea()
+        self.spark.set_size_request(-1, 12)
         self.spark.connect("draw", self._draw_spark)
-        body.pack_start(self.spark, True, True, 0)
-        for key, arrow, cls in (("down", "↓", "rate-down"), ("up", "↑", "rate-up")):
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-            col.set_valign(Gtk.Align.CENTER)
-            val = label("0.0", "rate", cls, xalign=1.0)
-            col.pack_start(val, False, False, 0)
-            col.pack_start(label(f"{arrow} Mb/s", "unit", xalign=1.0), False, False, 0)
-            setattr(self, f"rate_{key}", val)
-            body.pack_start(col, False, False, 0)
-        t.pack_start(body, True, True, 0)
+        box.pack_start(self.spark, False, False, 0)
+        btn.add(box)
+        self.net_btn = btn
         self.iface = None
-        return t
+        return btn
 
     # agents -------------------------------------------------------------------
+    def _section(self, title, meta):
+        """Small grey heading + rows; hidden while it has nothing to show."""
+        sec = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0), "section")
+        head = Gtk.Box()
+        head.pack_start(label(title, "field"), True, True, 0)
+        head.pack_end(meta, False, False, 0)
+        sec.pack_start(head, False, False, 0)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        sec.pack_start(body, False, False, 0)
+        return sec, body
+
     def _build_agents(self):
         self.agents_meta = label("", "sub", xalign=1.0)
-        t = css(tile("Agents", self.agents_meta), "compact")
-        self.agent_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        t.pack_start(self.agent_box, True, True, 0)
+        t, self.agent_box = self._section("Agents", self.agents_meta)
+        self.agents_sec = t
         self.agent_rows = {}  # pid -> Row
         self.agent_watch = AgentWatch()
         # /proc scan takes ~25 ms: run it off the UI thread.
@@ -1586,8 +1824,6 @@ class Dashboard(Gtk.Window):
                 row.set_tooltip_text(a["cwd"])
                 self.agent_rows[a["pid"]] = row
                 self.agent_box.pack_start(row, False, False, 0)
-            if not shown:
-                self.agent_box.pack_start(label("No agents running", "sub"), False, False, 6)
             self.agent_box.show_all()
         for a in shown:
             self.agent_rows[a["pid"]].show_state(
@@ -1596,16 +1832,17 @@ class Dashboard(Gtk.Window):
         extra = len(agents) - len(shown)
         working = sum(a["busy"] for a in agents)
         self.agents_meta.set_text(
-            f"{len(agents)} running" + (f", {working} working" if working else "") + (f"  (+{extra} more)" if extra else ""))
+            (f"{working} working" if working else "") + (f"  +{extra} more" if extra else ""))
+        self.agents_sec.set_visible(bool(shown))
+        self._sync_empty()
 
-    MAX_AGENTS = 3
+    MAX_AGENTS = 4
 
     # servers ------------------------------------------------------------------
     def _build_servers(self):
         self.servers_meta = label("", "sub", xalign=1.0)
-        t = css(tile("Servers", self.servers_meta), "compact")
-        self.server_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        t.pack_start(self.server_box, True, True, 0)
+        t, self.server_box = self._section("Dev servers", self.servers_meta)
+        self.servers_sec = t
         self.server_rows = {}  # pid -> KillRow
         self.servers_job = Job(servers_snapshot, self._apply_servers)
         return t
@@ -1626,33 +1863,30 @@ class Dashboard(Gtk.Window):
                 row.set_tooltip_text(f"{url}\n{s['cmd'][:120]}")
                 self.server_rows[s["pid"]] = row
                 self.server_box.pack_start(row, False, False, 0)
-            if not shown:
-                self.server_box.pack_start(label("No dev servers running", "sub"), False, False, 6)
             self.server_box.show_all()
         for s in shown:
             ports = ", ".join(f":{p}" for p in s["ports"][:2])
             self.server_rows[s["pid"]].show_state("on", f"{ports}  ·  {age_text(s['age'])}  ·  {human(s['mb'])}")
         extra = len(servers) - len(shown)
-        self.servers_meta.set_text(f"{len(servers)} running" + (f"  (+{extra} more)" if extra else "")
-                                   if servers else "")
+        self.servers_meta.set_text(f"+{extra} more" if extra else "")
+        self.servers_sec.set_visible(bool(shown))
+        self._sync_empty()
 
     def _refresh_net(self):
         self.iface, d, u = self.net.sample()
-        self.rate_down.set_text(rate(d))
-        self.rate_up.set_text(rate(u))
+        self.rate_lbl.set_text(f"↓ {rate(d)}  ↑ {rate(u)} Mb/s")
         self.spark.queue_draw()
 
     def _draw_spark(self, area, cr):
         w, h = area.get_allocated_width(), area.get_allocated_height()
         peak = max(max(self.net.down), max(self.net.up), 125_000)  # floor: 1 Mb/s
         cr.set_source_rgb(*rgb(C["track"]))
-        for frac in (0.0, 0.5):
-            cr.rectangle(0, round(h * frac), w, 1)
+        cr.rectangle(0, h - 1, w, 1)
         cr.fill()
         n = len(self.net.down)
-        for series, color in ((self.net.up, C["blue"]), (self.net.down, C["green"])):
+        for series, color in ((self.net.up, C["dim"]), (self.net.down, C["bar"])):
             cr.set_source_rgb(*rgb(color))
-            cr.set_line_width(2)
+            cr.set_line_width(1.5)
             for i, v in enumerate(series):
                 x, y = i * (w - 1) / (n - 1), h - 1 - (v / peak) * (h - 4)
                 cr.line_to(x, y) if i else cr.move_to(x, y)
@@ -1660,23 +1894,24 @@ class Dashboard(Gtk.Window):
         return False
 
     # services -----------------------------------------------------------------
-    def _build_services(self):
-        # Two tabs in the header: Dev services | Top memory
-        t = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0), "tile")
+    def _build_running(self):
+        # Tabs in the header: Running (agents, dev servers, services) | Memory | Print
+        t = self.running_tile = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0), "tile")
         head = css(Gtk.Box(spacing=4), "tile-head")
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120)
         self.tabs = {}
-        for key, title in (("services", "Dev"), ("hogs", "Memory")):
+        for key, title in (("services", "Running"), ("hogs", "Memory"), ("print", "Print")):
             b = css(Gtk.Button(label=title), "tab")
             b.set_relief(Gtk.ReliefStyle.NONE)
             b.connect("clicked", lambda _b, k=key: self._show_tab(k))
             self.tabs[key] = b
             head.pack_start(b, False, False, 0)
         self.tab_meta = Gtk.Stack()
-        self.stack_total = label("", "sub", xalign=1.0)
         self.hogs_meta = label("", "sub", xalign=1.0)
-        self.tab_meta.add_named(self.stack_total, "services")
+        self.tab_meta.add_named(Gtk.Box(), "services")
         self.tab_meta.add_named(self.hogs_meta, "hogs")
+        self.print_meta = label("", "sub", xalign=1.0)
+        self.tab_meta.add_named(self.print_meta, "print")
         head.pack_end(self.tab_meta, False, False, 0)
         t.pack_start(head, False, False, 0)
         t.pack_start(self.stack, True, True, 0)
@@ -1687,24 +1922,65 @@ class Dashboard(Gtk.Window):
         self.hog_rows = {}  # name -> KillRow
         self.hogs_job = Job(memory_hogs, self._apply_hogs)  # ~1 s of /proc reads: off the UI thread
 
+        prints = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.print_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        prints.pack_start(self.print_box, False, False, 0)
+        self.print_rows = {}  # job id -> KillRow
+        self.print_job = Job(print_queue, self._apply_print)
+
         svc = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         # A Gtk.Stack clips its pages, which cut off the rows' hover background
         # where it bleeds past the text (margin: 0 -10px). Widen the stack by
         # the same amount and inset the pages so the bleed stays inside it.
         css(self.stack, "tab-stack")
-        for page in (svc, hogs):
+        for page in (svc, hogs, prints):
             page.set_margin_start(10)
             page.set_margin_end(10)
-        self.stack.add_named(svc, "services")
-        self.stack.add_named(hogs, "hogs")
+        for page, key in ((svc, "services"), (hogs, "hogs"), (prints, "print")):
+            sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    vscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+            sw.add(page)  # wraps in a Viewport
+            sw.get_child().set_shadow_type(Gtk.ShadowType.NONE)
+            self.stack.add_named(sw, key)
         self.tab = "services"
         set_class(self.tabs["services"], "active", True)
-        t, outer = svc, t
+        svc.set_spacing(14)
+        svc.pack_start(self._build_agents(), False, False, 0)
+        svc.pack_start(self._build_servers(), False, False, 0)
+        self.empty_lbl = label("Nothing running", "sub")
+        svc.pack_start(self.empty_lbl, False, False, 0)
+        # Stopped services fold away; the toggle sits in the heading so the
+        # rows it reveals never appear under the cursor (a double-click would
+        # otherwise start whatever lands there).
+        self.show_stopped = False
+        self.stopped_btn = css(Gtk.Button(), "more")
+        self.stopped_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.stopped_lbl = label("", "more-label")
+        self.stopped_btn.add(self.stopped_lbl)
+        self.stopped_btn.connect("clicked", lambda *_: (setattr(self, "show_stopped", not self.show_stopped),
+                                                         self._sync_stopped()))
+        self.svc_meta = label("", "sub", xalign=1.0)
+        meta = Gtk.Box(spacing=14)
+        meta.pack_start(self.svc_meta, False, False, 0)
+        meta.pack_start(self.stopped_btn, False, False, 0)
+        svc_sec, t = self._section("Services", meta)
+        svc.pack_start(svc_sec, False, False, 0)
+        outer = self.running_tile
         self.docker_row = ServiceRow(
             self, "Docker",
             lambda: ok("systemctl", "start", "docker.service"),
             lambda: ok("systemctl", "stop", "docker.service", "docker.socket", "containerd.service"))
         t.pack_start(self.docker_row, False, False, 0)
+        self.rootless_row = ServiceRow(
+            self, "Docker (rootless)",
+            lambda: ok("systemctl", "--user", "start", "docker.service"),
+            lambda: ok("systemctl", "--user", "stop", "docker.service"))
+        t.pack_start(self.rootless_row, False, False, 0)
+        self.ctr_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        t.pack_start(self.ctr_box, False, False, 0)
+        self.ctr_rows = {}  # rootless container name -> ServiceRow
+        for name in load_seen_containers():
+            self._add_ctr_row(name)
         self.supa_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         t.pack_start(self.supa_box, False, False, 0)
         self.supa_rows, self.supa_seen = {}, load_seen_projects()
@@ -1718,13 +1994,34 @@ class Dashboard(Gtk.Window):
             t.pack_start(row, False, False, 0)
         return outer
 
+    def _service_rows(self):
+        return [self.docker_row, self.rootless_row, *self.ctr_rows.values(),
+                *self.supa_rows.values(), *self.pg_rows.values()]
+
+    def _sync_stopped(self):
+        rows = self._service_rows()
+        stopped = [r for r in rows if not (r.on or r.busy)]
+        for r in rows:
+            r.set_visible(r.on or r.busy or self.show_stopped)
+        self.stopped_btn.set_visible(bool(stopped))
+        self.stopped_lbl.set_text("Hide stopped  ▴" if self.show_stopped else
+                                  f"Show {len(stopped)} stopped  ▾")
+        self._sync_empty()
+
+    def _sync_empty(self):
+        if not hasattr(self, "stopped_btn"):
+            return
+        anything = (self.agents_sec.get_visible() or self.servers_sec.get_visible()
+                    or any(r.on or r.busy for r in self._service_rows()))
+        self.empty_lbl.set_visible(not anything)
+
     def _add_supa_row(self, proj):
         def start(w=self.supa_seen[proj]):
             if run("systemctl", "is-active", "docker.service") != "active" \
                     and not ok("systemctl", "start", "docker.service"):
                 return False
             return ok("supabase", "start", "--workdir", w)
-        row = ServiceRow(self, f"Supabase · {proj}", start,
+        row = ServiceRow(self, f"Supabase  ·  {proj}", start,
                          lambda w=self.supa_seen[proj]: ok("supabase", "stop", "--workdir", w))
         row.set_tooltip_text(self.supa_seen[proj])
         self.supa_rows[proj] = row
@@ -1732,6 +2029,24 @@ class Dashboard(Gtk.Window):
         # keep rows alphabetical
         for i, p in enumerate(sorted(self.supa_rows)):
             self.supa_box.reorder_child(self.supa_rows[p], i)
+        row.show_all()
+
+    def _add_ctr_row(self, key):
+        side, name = key.split("/", 1)
+        rootless = side == "rootless"
+        host = ROOTLESS_DOCKER if rootless else SYSTEM_DOCKER
+        sysctl = ("systemctl", "--user") if rootless else ("systemctl",)
+
+        def start():  # bring its Docker up first if needed
+            return ((run(*sysctl, "is-active", "docker.service") == "active"
+                     or ok(*sysctl, "start", "docker.service"))
+                    and ok("docker", "-H", host, "start", name))
+        row = ServiceRow(self, f"Docker  ·  {name}", start, lambda: ok("docker", "-H", host, "stop", name))
+        row.set_tooltip_text(f"{'Rootless' if rootless else 'System'} Docker container")
+        self.ctr_rows[key] = row
+        self.ctr_box.pack_start(row, False, False, 0)
+        for i, n in enumerate(sorted(self.ctr_rows)):
+            self.ctr_box.reorder_child(self.ctr_rows[n], i)
         row.show_all()
 
     def _show_tab(self, key):
@@ -1742,6 +2057,8 @@ class Dashboard(Gtk.Window):
         self.tab_meta.set_visible_child_name(key)
         if key == "hogs":
             self.hogs_job.kick()
+        if key == "print":
+            self.print_job.kick()
 
     def _apply_hogs(self, hogs):
         if [h[0] for h in hogs] != list(self.hog_rows):
@@ -1766,12 +2083,62 @@ class Dashboard(Gtk.Window):
         pids = self.hog_pids.get(name, [])
         Job(lambda: kill_procs(pids), lambda _r: self.hogs_job.kick()).kick()
 
+    MAX_PRINT = 5
+
+    def _apply_print(self, jobs):
+        shown = jobs[:self.MAX_PRINT]
+        if [j["id"] for j in shown] != list(self.print_rows):
+            for child in self.print_box.get_children():
+                self.print_box.remove(child)
+                child.destroy()
+            self.print_rows = {}
+            for j in shown:
+                row = KillRow(j["title"], None,
+                              lambda jid=j["id"]: Job(lambda: ok("cancel", jid, timeout=10), lambda done, jid=jid: (
+                                  None if done else notify("Couldn't cancel print job", jid), self.print_job.kick())).kick(),
+                              verb="Cancel", doing="cancelling…")
+                self.print_rows[j["id"]] = row
+                self.print_box.pack_start(row, False, False, 0)
+            if not shown:
+                self.print_box.pack_start(label("No print jobs", "sub"), False, False, 6)
+            self.print_box.show_all()
+        for j in shown:
+            size = f"{j['size'] / 1024:.0f} KB" if j["size"] < MB else human(j["size"] / MB)
+            if j["problem"]:
+                state, text = "alert", "offline"
+            else:
+                state, text = ("work", "printing") if j["active"] else ("off", "queued")
+            printer = j["printer"].removeprefix("Brother-").removesuffix("-series")
+            row = self.print_rows[j["id"]]
+            row.show_state(state, f"{printer}  ·  {text}")
+            row.set_tooltip_text("\n".join(filter(None, (j["title"], j["printer"], j["problem"], size))))
+        extra = len(jobs) - len(shown)
+        self.print_meta.set_text(f"{len(jobs)} job{'s' * (len(jobs) != 1)}" + (f"  (+{extra} more)" if extra else "")
+                                 if jobs else "queue empty")
+
     def _apply_services(self, snap):
-        state, supa = snap
+        state, supa, ctrs = snap
         d_on, d_mb = state.get("docker.service", (False, 0.0))
         c_mb = state.get("containerd.service", (False, 0.0))[1]
         total = d_mb + c_mb if d_on else 0.0
         self.docker_row.update(d_on, human(d_mb + c_mb) if d_on else "off")
+        r_on, r_mb = state.get("rootless", (False, 0.0))
+        r_total = r_mb + sum(mb for k, (_on, mb) in ctrs.items() if k.startswith("rootless/")) if r_on else 0.0
+        self.rootless_row.update(r_on, human(r_total) if r_on else "off")
+        total += r_total
+        total += sum(mb for k, (_on, mb) in ctrs.items() if k.startswith("system/"))
+        # A side whose daemon is up is authoritative: drop rows for removed containers.
+        up = {"system": d_on, "rootless": r_on}
+        for gone in [k for k in self.ctr_rows if up[k.split("/", 1)[0]] and k not in ctrs]:
+            self.ctr_rows.pop(gone).destroy()
+        for key in ctrs:
+            if key not in self.ctr_rows:
+                self._add_ctr_row(key)
+        if set(self.ctr_rows) != set(load_seen_containers()):
+            save_seen_containers(self.ctr_rows)
+        for key, row in self.ctr_rows.items():
+            on, mb = ctrs.get(key, (False, 0.0))
+            row.update(on, human(mb) if on else "off")
         new = {p: wd for p, (_mb, wd) in supa.items() if wd and self.supa_seen.get(p) != wd}
         if new:
             for p, wd in new.items():
@@ -1783,71 +2150,89 @@ class Dashboard(Gtk.Window):
         for proj, row in self.supa_rows.items():
             on = proj in supa
             mb = supa[proj][0] if on else 0.0
-            row.update(on, human(mb) if on else ("off" if d_on else "needs Docker"))
+            row.update(on, human(mb) if on else "off")
             total += mb
         for unit, row in self.pg_rows.items():
             on, mb = state.get(unit, (False, 0.0))
             row.update(on, human(mb) if on else "off")
             total += mb if on else 0.0
-        self.stack_total.set_text(f"{human(total)} in use" if total else "all off")
+        self.svc_meta.set_text(f"{human(total)} in use" if total else "")
+        self._sync_stopped()
 
     # audio --------------------------------------------------------------------
     def _build_audio(self):
-        t = tile("Audio")
-        # One chip per device with a short name; the active one is highlighted.
-        self.chips = {}      # kind -> FlowBox
-        self.chip_keys = {}  # kind -> tuple of device names currently shown
-        for tag, kind in (("Output", "output"), ("Microphone", "input")):
-            t.pack_start(label(tag, "field"), False, False, 0)
-            flow = css(Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=8,
-                                   row_spacing=8, max_children_per_line=4), "chips")
-            flow.set_homogeneous(False)
-            self.chips[kind] = flow
-            t.pack_start(flow, False, False, 0)
-        t.pack_start(Gtk.Box(), True, True, 0)  # push rows to the bottom
-        self.mic_row = Row("Mic", lambda: self.keys.handle("mic-mute"))
-        self.ee_row = Row("Sound enhancement", self._toggle_easyeffects)
-        t.pack_start(self.mic_row, False, False, 0)
-        t.pack_start(self.ee_row, False, False, 0)
-        return t
+        """Output ▾  Mic ▾: one dropdown per device kind instead of a chip wall."""
+        row = css(Gtk.Box(spacing=10, homogeneous=True), "pickers")
+        self.pickers = {}    # kind -> (value label, popover list box)
+        self.chip_keys = {}  # kind -> tuple of device names currently listed
+        for tag, kind, glyph in (("Output", "output", G["speakers"]), ("Mic", "input", G["mic"])):
+            btn = css(Gtk.MenuButton(), "picker")
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            inner = Gtk.Box(spacing=10)
+            inner.pack_start(icon(glyph, 16, "picker-glyph"), False, False, 0)
+            inner.pack_start(label(tag, "picker-tag"), False, False, 0)
+            val = label("—", "picker-value")
+            val.set_ellipsize(Pango.EllipsizeMode.END)
+            inner.pack_start(val, True, True, 0)
+            inner.pack_end(icon("pan-down-symbolic", 14, "picker-glyph"), False, False, 0)
+            btn.add(inner)
+            pop = css(Gtk.Popover(), "picker-pop")
+            pop.set_relative_to(btn)
+            pop.set_position(Gtk.PositionType.TOP)
+            lst = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            lst.set_margin_top(6); lst.set_margin_bottom(6)
+            lst.set_margin_start(6); lst.set_margin_end(6)
+            pop.add(lst)
+            btn.set_popover(pop)
+            self.pickers[kind] = (val, lst, pop)
+            row.pack_start(btn, True, True, 0)
+        return row
 
     def _pick(self, kind, name):
-        # Highlight immediately; the pactl event that follows confirms it.
-        for chip in self.chips[kind].get_children():
-            set_class(chip.get_child(), "active", chip.get_child().device == name)
+        # Show it immediately; the pactl event that follows confirms it.
+        val, lst, pop = self.pickers[kind]
+        for item in lst.get_children():
+            set_class(item, "active", item.device == name)
+            if item.device == name:
+                val.set_text(item.short)
+        pop.popdown()
         spawn(AUDIO_SWITCH, "set", kind, name)
 
     def _toggle_easyeffects(self):
-        if self.ee_row.state == "on":
-            spawn("easyeffects", "-q")
-        else:
-            spawn("easyeffects", "--gapplication-service")
-        self.ee_row.show_state("busy", "…")
-        later(2500, self.toggles.kick)
+        want = not self.ee_t.on
+        spawn("flatpak", "run", "com.github.wwmm.easyeffects", "--service-mode") if want else spawn("pkill", "-x", "easyeffects")
+        self._optimistic(self.ee_t, want, "Starting…" if want else "Off", settle=4.0)
 
     def _apply_audio(self, a):
         for kind, items, current in (("output", a["outputs"], a["output"]), ("input", a["inputs"], a["input"])):
-            flow = self.chips[kind]
+            val, lst, _pop = self.pickers[kind]
             key = tuple(name for name, _ in items)
             if key != self.chip_keys.get(kind):  # device list changed: rebuild
                 self.chip_keys[kind] = key
-                for child in flow.get_children():
-                    flow.remove(child)
+                for child in lst.get_children():
+                    lst.remove(child)
                     child.destroy()
                 for name, desc in items:
-                    chip = css(Gtk.Button(label=short_device_name(name, desc, kind)), "chip")
-                    chip.set_relief(Gtk.ReliefStyle.NONE)
-                    chip.set_tooltip_text(
-                        "AudioRelay: your phone as the PC's microphone"
-                        + (" (this output plays into that mic)" if kind == "output" else "")
-                        if "audiorelay" in name else desc)
-                    chip.device = name
-                    chip.connect("clicked", lambda _b, k=kind, n=name: self._pick(k, n))
-                    flow.add(chip)
-                flow.show_all()
-            for child in flow.get_children():
-                set_class(child.get_child(), "active", child.get_child().device == current)
-        self.mic_row.show_state("alert" if a["muted"] else "on", "muted" if a["muted"] else "live")
+                    short = short_device_name(name, desc, kind)
+                    item = css(Gtk.Button(), "pick-item")
+                    item.set_relief(Gtk.ReliefStyle.NONE)
+                    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                    box.pack_start(label(short, "pick-name"), False, False, 0)
+                    sub = label("Your phone as the PC's mic" if "audiorelay" in name else desc, "pick-desc")
+                    sub.set_ellipsize(Pango.EllipsizeMode.END)
+                    sub.set_max_width_chars(40)
+                    box.pack_start(sub, False, False, 0)
+                    item.add(box)
+                    item.device, item.short = name, short
+                    item.connect("clicked", lambda _b, k=kind, n=name: self._pick(k, n))
+                    lst.pack_start(item, False, False, 0)
+                lst.show_all()
+            for item in lst.get_children():
+                set_class(item, "active", item.device == current)
+                if item.device == current:
+                    val.set_text(item.short)
+        live = not a["muted"]
+        self.mic_t.show_state(live, "Live" if live else "Muted")
 
     def _watch_audio(self):
         """Refresh audio only when PipeWire says something changed."""
@@ -1897,8 +2282,9 @@ class Dashboard(Gtk.Window):
         line.pack_end(self.bright_val, False, False, 0)
         t.pack_start(line, False, False, 0)
 
-        # quick toggles
-        row = css(Gtk.Box(spacing=10, homogeneous=True), "toggles")
+        # quick toggles (3 x 2)
+        row = css(Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True,
+                           row_homogeneous=True), "toggles")
         self.wifi_t = ToggleTile("Wi-Fi", G["wifi"], G["wifi_off"], self._flip_wifi)
         self.wifi_armed = 0
         self.bt_t = ToggleTile("Bluetooth", G["bt"], G["bt_off"], lambda: self._flip(BLUETOOTH, self.bt_t))
@@ -1906,9 +2292,13 @@ class Dashboard(Gtk.Window):
         self.settling = {}  # toggle -> time until which its click is still applying
         self.hp_t = ToggleTile("Headphones", G["headphones"], G["headphones"], self._flip_headphones)
         self.hp_t.show_state(False, "…")
-        for w in (self.wifi_t, self.bt_t, self.dnd_t, self.hp_t):
-            row.pack_start(w, True, True, 0)
+        self.mic_t = ToggleTile("Microphone", G["mic"], G["mic_off"], lambda: self.keys and self.keys.handle("mic-mute"))
+        self.ee_t = ToggleTile("Enhance", G["speakers"], G["speakers"], self._toggle_easyeffects)
+        self.ee_t.set_tooltip_text("EasyEffects sound enhancement")
+        for i, w in enumerate((self.wifi_t, self.bt_t, self.hp_t, self.mic_t, self.dnd_t, self.ee_t)):
+            row.attach(w, i % 3, i // 3, 1, 1)
         t.pack_start(row, True, True, 0)
+        t.pack_start(self._build_audio(), False, False, 0)
 
         # power profile
         seg = css(Gtk.Box(homogeneous=True), "segmented")
@@ -1997,14 +2387,14 @@ class Dashboard(Gtk.Window):
             self.settling.pop(self.hp_t, None)
             self.hp_t.show_state(hp["connected"], (f"Connected · {hp['battery']}%" if hp["battery"] is not None
                                                    else "Connected") if hp["connected"] else "Not connected")
-        self.ee_row.show_state("on" if t["easyeffects"] else "off", "on" if t["easyeffects"] else "off")
+        self._settled(self.ee_t, t["easyeffects"], "On" if t["easyeffects"] else "Off")
         for key, b in self.profile_btns.items():
             set_class(b, "active", key == t["profile"])
         # network identity lives here (D-Bus), rates in _refresh_net (/sys)
         self.ssid_lbl.set_text(t["ssid"] or ("Wired" if self.iface and not self.iface.startswith("wl") else "Offline"))
         q = wifi_quality(self.iface) if self.iface else None
-        bars = "" if q is None else "  ·  signal " + "▮" * round(q * 4) + "▯" * (4 - round(q * 4))
-        self.net_sub.set_text(f"{self.iface or '—'}  ·  {t['ip']}{bars}")
+        bars = "" if q is None else f"\nSignal {round(q * 100)}%"
+        self.net_btn.set_tooltip_text(f"{self.iface or '—'}  ·  {t['ip']}{bars}\n\nClick for networks")
 
 
 def output_geometry(name):

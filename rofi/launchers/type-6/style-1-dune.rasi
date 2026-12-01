@@ -9,7 +9,7 @@
 
 /*****----- Configuration -----*****/
 configuration {
-	modi:                       "drun,utilities:/home/mohammad/.config/rofi/scripts/utilities.sh,clipboard:/home/mohammad/.config/rofi/scripts/clipboard.sh";
+	modi:                       "drun,utilities:/home/mohammad/.config/rofi/scripts/utilities.sh,clipboard:/home/mohammad/.config/rofi/scripts/clipboard.py";
     show-icons:                 true;
     display-drun:               "APPS";
 	display-utilities:          "UTILITIES";
@@ -26,6 +26,8 @@ configuration {
 	kb-custom-1:                 "Control+c";
 	/* X11 reports Ctrl+Shift+C as the uppercase keysym Control+C. */
 	kb-custom-2:                 "Control+C";
+	/* Clipboard: remove the highlighted entry. */
+	kb-custom-3:                 "Alt+Delete";
 	window-format:              "{w} · {c} · {t}";
 }
 

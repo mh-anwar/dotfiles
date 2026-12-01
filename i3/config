@@ -17,23 +17,27 @@ bindsym XF86AudioNext exec --no-startup-id playerctl next
 bindsym XF86AudioPrev exec --no-startup-id playerctl previous
 
 # Notifications: bring back the last one / dismiss all
-bindsym $mod+n exec --no-startup-id dunstctl history-pop
-bindsym $mod+Shift+n exec --no-startup-id dunstctl close-all
+bindsym $mod+n exec --no-startup-id ~/.config/notifyd/notifyctl history-pop
+bindsym $mod+Shift+n exec --no-startup-id ~/.config/notifyd/notifyctl close-all
 
 # Pick audio output / microphone
 bindsym $mod+o exec --no-startup-id $HOME/.config/rofi/scripts/audio-switch.sh
+# Deadlines (hackathon, assignments…): add / remove; nearest shows in polybar + dashboard
+bindsym $mod+t exec --no-startup-id $HOME/.config/rofi/scripts/deadline.sh
 
 # Use Mouse+$mod to drag floating windows to their wanted position
 floating_modifier $mod
 
 # start a terminal
-bindsym $mod+Return exec kitty
+# Cache kitty's Python bytecode (/usr/lib/kitty is read-only, so it recompiles every launch)
+bindsym $mod+Return exec env PYTHONPYCACHEPREFIX=$HOME/.cache/kitty-pycache kitty
 
 # kill focused window
 bindsym $mod+Shift+q kill
 
 # start rofi instead of dmenu for program launching
 bindsym $mod+d exec --no-startup-id $HOME/.config/rofi/scripts/launcher_dune_random
+bindsym $mod+c exec --no-startup-id ~/.config/rofi/scripts/clipboard-menu.sh # Clipboard history
 
 focus_follows_mouse no
 
@@ -172,12 +176,14 @@ bindsym $mod+equal scratchpad show
 for_window [instance="scratchpad"] floating enable, resize set 1200 700, move position center
 
 # Float utility windows — use `xprop` to find class, instance, title, etc.
-for_window [class="Pavucontrol"] floating enable, resize set 800 500
+for_window [class="(?i)^(pa|pw)vucontrol$"] floating enable, resize set 980 640, move position center
 for_window [class="Blueman-manager"] floating enable, resize set 900 650
 for_window [class="KeePassXC" title="^(?!KeePassXC$)"] floating enable
 for_window [class="Nm-connection-editor"] floating enable
-for_window [class="Copyq"] floating enable
+for_window [class="^Clipboard$"] floating enable, resize set 760 720, move position center
+for_window [class="Deadlines"] floating enable, move position center
 for_window [class="Gnome-calculator"] floating enable
+for_window [class="gnome-network-displays"] floating enable, resize set 500 600, move position center
 for_window [class="Xfce4-notifyd"] floating enable, border none
 for_window [window_role="pop-up"] floating enable
 for_window [window_role="task_dialog"] floating enable
@@ -191,20 +197,25 @@ exec_always --no-startup-id picom --config $HOME/.config/picom/picom.conf -b
 #exec --no-startup-id feh --bg-scale $HOME/.config/i3/blackhole.jpg $HOME/.config/i3/dune2.jpg $HOME/.config/i3/stormLookout.jpg # Feh for wallpaper management
 exec --no-startup-id feh --bg-scale $HOME/.config/i3/stormtrooperblue.jpg $HOME/.config/i3/lockscreen.png $HOME/.config/i3/oldworm.jpg
 exec --no-startup-id nm-applet # Network manager applet
-exec --no-startup-id dunst # Notifications (config: ~/.config/dunst/dunstrc)
+exec --no-startup-id ~/.config/notifyd/notifyd.py # Notifications: graphite cards, buttons inside (replaces dunst)
 
 exec_always --no-startup-id $HOME/.config/i3/monitors.sh
+exec_always --no-startup-id $HOME/.config/i3/one-per-monitor.py # One window per monitor, spill new ones to the right
+exec_always --no-startup-id pkill -f '[p]ython3 .*popup-dim.py'; $HOME/.config/i3/popup-dim.py # Dim the screen behind a focused popup (picom _POPUP_DIM rule)
 
 exec firefox # Start Firefox on login
 exec --no-startup-id blueman-applet # Bluetooth manager
+exec --no-startup-id ~/.config/i3/bt-watchdog.sh # kills blueman window if it freezes
+exec --no-startup-id ~/.config/i3/net-failover.sh # Wi-Fi with no internet -> phone hotspot (Giedi Prime)
 exec --no-startup-id flameshot # Screenshot tool
 exec --no-startup-id kdeconnect-indicator # KDE Connect to phone applet
-exec --no-startup-id copyq # Clipboard manager
+exec --no-startup-id ~/.config/i3/kdeconnect-received.sh # "Received from phone" notification with Open buttons
+exec --no-startup-id ~/.config/i3/clipd.py # Clipboard history (last 100, $mod+c to pick)
 exec_always --no-startup-id $HOME/.config/polybar/launch.sh
 exec_always --no-startup-id $HOME/.config/dashboard/launch.sh # Desktop dashboard on the laptop screen
 exec --no-startup-id /usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1 # Password prompts for GUI apps
 exec --no-startup-id udiskie --automount --notify --smart-tray # Auto-mount USB drives
-exec --no-startup-id easyeffects --gapplication-service # Mic cleanup / speaker EQ
+exec --no-startup-id flatpak run com.github.wwmm.easyeffects --service-mode # Mic cleanup / speaker EQ
 # Lock after 10 min idle, unless audio is playing or a window is fullscreen.
 # Lock-on-suspend is handled by the betterlockscreen@ system service.
 exec --no-startup-id xset s 600 600
@@ -243,3 +254,6 @@ workspace 3 output HDMI-A-0
 # exec --no-startup-id xss-lock --transfer-sleep-lock -- i3lock --nofork
 #bindsym $mod+d focus child
 #exec_always --no-startup-id dunst -config ~/.config/dunst/dunstrc
+
+# Dictation (toggle): record, then transcribe locally with Whisper and type
+bindsym $mod+Shift+d exec --no-startup-id ~/.local/bin/dictate

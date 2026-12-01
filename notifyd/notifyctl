@@ -1,0 +1,13 @@
+#!/bin/sh
+# notifyctl history-pop | close-all | pause | resume | paused   (talks to notifyd.py)
+call() { gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications "$@" >/dev/null; }
+prop() { gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+         --method org.freedesktop.DBus.Properties."$@"; }
+case "$1" in
+  history-pop) call --method dev.notifyd.Control.HistoryPop ;;
+  close-all)   call --method dev.notifyd.Control.CloseAll ;;
+  pause)       prop Set org.dunstproject.cmd0 pauseLevel "<uint32 50>" >/dev/null ;;
+  resume)      prop Set org.dunstproject.cmd0 pauseLevel "<uint32 0>" >/dev/null ;;
+  paused)      prop Get org.dunstproject.cmd0 pauseLevel ;;
+  *) echo "usage: notifyctl history-pop|close-all|pause|resume|paused" >&2; exit 1 ;;
+esac

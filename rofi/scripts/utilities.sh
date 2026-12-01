@@ -14,6 +14,7 @@ if [[ "${ROFI_RETV:-0}" -eq 1 ]]; then
         storage)   setsid gtk-launch org.gnome.baobab >/dev/null 2>&1 & ;;
         disks)     setsid gtk-launch org.gnome.DiskUtility >/dev/null 2>&1 & ;;
         partitions) setsid gtk-launch gparted >/dev/null 2>&1 & ;;
+        transcribe) setsid "$HOME/.local/bin/transcribe" >/dev/null 2>&1 & ;;
     esac
     exit 0
 fi
@@ -28,7 +29,8 @@ entry() {
 entry 'PDF Tricks' '<b>PDF Tricks</b>&#10;<span size="small" weight="light">Merge, split, compress, and convert PDFs locally</span>' 'pdf merge split compress convert document' '/var/lib/flatpak/exports/share/icons/hicolor/scalable/apps/com.github.muriloventuroso.pdftricks.svg' pdf
 entry 'Video Trimmer' '<b>Video Trimmer</b>&#10;<span size="small" weight="light">Cut and shorten videos locally</span>' 'video trim cut clip shorten' '/var/lib/flatpak/exports/share/icons/hicolor/scalable/apps/org.gnome.gitlab.YaLTeR.VideoTrimmer.svg' video
 entry 'Switcheroo' '<b>Switcheroo</b>&#10;<span size="small" weight="light">Convert, resize, and compress images locally</span>' 'image convert resize compress webp png jpg' '/var/lib/flatpak/exports/share/icons/hicolor/scalable/apps/io.gitlab.adhami3310.Converter.svg' image
-entry 'Kazam' '<b>Kazam</b>&#10;<span size="small" weight="light">Record your screen or take screenshots</span>' 'screen record recording screenshot capture video' '/usr/share/icons/hicolor/64x64/icons/kazam.png' screenshot
+entry 'Transcribe Audio' '<b>Transcribe Audio</b>&#10;<span size="small" weight="light">Turn a voice note or recording into text locally</span>' 'transcribe transcription audio voice note memo speech text whisper m4a aac mp3' '/usr/share/icons/Papirus/64x64/apps/preferences-desktop-text-to-speech.svg' transcribe
+entry 'Kazam''<b>Kazam</b>&#10;<span size="small" weight="light">Record your screen or take screenshots</span>' 'screen record recording screenshot capture video' '/usr/share/icons/hicolor/64x64/icons/kazam.png' screenshot
 entry 'Flameshot' '<b>Flameshot</b>&#10;<span size="small" weight="light">Capture and annotate screenshots</span>' 'screenshot screen capture annotate' '/usr/share/icons/hicolor/scalable/apps/flameshot.svg' capture
 entry 'Simple Scan' '<b>Simple Scan</b>&#10;<span size="small" weight="light">Scan documents from a connected scanner</span>' 'scan scanner document' '/usr/share/icons/hicolor/scalable/apps/org.gnome.SimpleScan.svg' scan
 entry 'gscan2pdf' '<b>gscan2pdf</b>&#10;<span size="small" weight="light">Scan and assemble multi-page PDFs</span>' 'scan pdf ocr document' '/usr/share/pixmaps/gscan2pdf.svg' scanpdf

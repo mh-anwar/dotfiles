@@ -13,6 +13,13 @@ if [ $NUM_DISPLAYS -eq 3 ];
         i3-msg 'workspace 2, move workspace to output DisplayPort-0'
         i3-msg 'workspace 3, move workspace to output HDMI-A-0'
         i3-msg 'workspace 1, move workspace to output eDP'
+    elif xrandr --query | grep -q "^HDMI-A-0 connected"; then
+        # Laptop + one HDMI monitor on the left (normal layout)
+        # xrandr --output HDMI-A-0 --mode 1920x1080 --pos 0x0 --rotate normal --output eDP --primary --mode 1920x1080 --pos 1920x0 --rotate normal --output DisplayPort-0 --off
+        # TEMP: laptop on the left, HDMI on the right
+        xrandr --output eDP --primary --mode 1920x1080 --pos 0x0 --rotate normal --output HDMI-A-0 --mode 1920x1080 --pos 1920x0 --rotate normal --output DisplayPort-0 --off
+        i3-msg 'workspace 2, move workspace to output HDMI-A-0'
+        i3-msg 'workspace 1, move workspace to output eDP'
     else
         # Enable one screen (laptop display)
         xrandr --output eDP --primary --mode 1920x1080 --pos 0x0 --rotate normal --output HDMI-A-0 --off --output DisplayPort-0 --off

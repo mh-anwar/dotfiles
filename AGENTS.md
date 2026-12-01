@@ -1,6 +1,6 @@
 # Dotfiles - i3 Desktop Environment
 
-`~/.config` dotfiles for an i3wm desktop on Ubuntu/Debian. Only these are tracked in git: `i3`, `dashboard`, `polybar`, `dunst`, `picom`, `rofi`, `kitty`, `nvim`, `gtk-3.0`, `themes/TrueBlack`, `flameshot`, `lyrebird`, `pavucontrol.ini`. Everything else in `~/.config` is app state — ignore it.
+`~/.config` dotfiles for an i3wm desktop on Ubuntu/Debian. Only these are tracked in git: `i3`, `dashboard`, `polybar`, `notifyd`, `dunst` (retired), `picom`, `rofi`, `kitty`, `nvim`, `gtk-3.0`, `themes/TrueBlack`, `flameshot`, `lyrebird`, `pavucontrol.ini`. Everything else in `~/.config` is app state — ignore it.
 
 ## How to Work With Me
 
@@ -15,6 +15,7 @@ Lead with the conclusion. No deep technical explanations unless I ask.
 - Don't overthink. For small changes, read the relevant file, make the edit, done.
 - Don't explore the whole repo or re-read files you just edited.
 - Fix the specific thing I asked about — don't refactor, rename, or remove features unless asked.
+- But do fix small polish issues you notice along the way (hover states, alignment, icon sizes, contrast) without asking — check hover/open states, not just the idle screenshot.
 - If something is genuinely ambiguous, ask one short question instead of guessing big.
 
 
@@ -28,9 +29,12 @@ Lead with the conclusion. No deep technical explanations unless I ask.
 - Manual lock `$mod+Shift+p`: `i3lock-multimonitor` (clone into `i3/i3lock-multimonitor/`)
 - `osd.sh` — volume/brightness/mic keys; forwards to the dashboard process (D-Bus `dev.dashboard.Osd`), which applies the change and shows the Windows-style bottom-centre popup. Falls back to plain pactl/brightnessctl if the dashboard isn't running
 - `docker-toggle.sh` — helper script
-- Dashboard (`dashboard/`; Dev tab auto-discovers Supabase projects from container labels, remembered in `~/.cache/dashboard/`): full-screen bento grid on workspace 0 (`$mod+``, pinned to eDP). Workspace 0 is dashboard-only: apps opened there get moved to the previous workspace. Holds network, uptime, brightness (moved off polybar)
-- Notifications: `dunst` (`dunst/dunstrc`) — left-click opens the app; `$mod+n` last notification, `$mod+Shift+n` dismiss all. `focus_on_window_activation focus` so clicks jump to the app's workspace
-- Autostarts: picom, polybar, dunst, nm-applet, blueman, flameshot, copyq, kdeconnect, udiskie, easyeffects, keepassxc, polkit-gnome, firefox, `dashboard/launch.sh`
+- `net-failover.sh` — autostarted; Wi-Fi with no internet for ~30 s → phone hotspot `Giedi Prime` (autoconnect-priority -10, metered), retries the venue network with backoff; captive portals only notify
+- Deadlines: `$mod+t` → `rofi/scripts/deadline.sh` → GTK window `deadline-ui.py` (named deadlines in `~/.local/share/deadlines/list`); nearest shown in polybar (`module/deadline`) and the dashboard clock tile; 1 day / 2 h / 30 min / time's-up notifications
+- Rofi popups (`rofi -dmenu`) use `rofi/menu.rasi` (graphite) via `@theme` in `config.rasi`; launchers pass their own `-theme`
+- Dashboard (`dashboard/`; six tiles: art+tools, Running (agents, dev servers, services — stopped ones folded) / Memory / Print tabs, clock, System (CPU/mem/swap/temp/fan/network), Controls (toggles, audio dropdowns, power profile). Services auto-discover Supabase projects from container labels, remembered in `~/.cache/dashboard/`): full-screen bento grid on workspace 0 (`$mod+``, pinned to eDP). Workspace 0 is dashboard-only: apps opened there get moved to the previous workspace. Holds network, uptime, brightness (moved off polybar)
+- Notifications: `notifyd/notifyd.py` (own daemon, replaced dunst 2026-11-30): graphite cards top-right of the focused monitor, action buttons inside the card, click = default action / focus app, ✕ or right-click dismisses, hover pauses. Implements dunst's `pauseLevel` so the dashboard Focus toggle works. `notifyd/notifyctl history-pop|close-all|pause|resume` ($mod+n / $mod+Shift+n). Ubuntu's AppArmor profile for `/usr/bin/notify-send` blocks its buttons unless `/etc/apparmor.d/local/notify-send` allows GetCapabilities + the signals
+- Autostarts: picom, polybar, notifyd, nm-applet, blueman, flameshot, clipd, kdeconnect, udiskie, easyeffects, keepassxc, polkit-gnome, firefox, `dashboard/launch.sh`
 
 ### Polybar (`polybar/`)
 - Bar `the_one_bar`, launched on every monitor by `launch.sh`
@@ -43,7 +47,7 @@ Lead with the conclusion. No deep technical explanations unless I ask.
 
 ### Rofi (`rofi/`)
 - adi1090x theme collection; custom launcher style `launchers/type-6/style-1-dune.rasi`
-- Extra scripts in `scripts/`: `audio-switch.sh`, `clipboard.sh` (copyq), `utilities.sh`
+- Extra scripts in `scripts/`: `audio-switch.sh`, `clipboard.py` (history from `i3/clipd.py`, last 100 copies incl. images (PNGs in `~/.local/share/clipboard/img`), skips KeePassXC; `$mod+c`/bar icon open `clipboard-ui.py` (GTK window, big image previews, search, Text/Images filter; toggles); `$mod+c`, the polybar clipboard icon, or the launcher Clipboard tab; Enter/click/Ctrl+C copies, Alt+Delete removes), `utilities.sh`, `omnitools.sh` (serves the local OmniTools fork — `~/.local/share/omni-tools`, branch `custom`, no Docker — on 127.0.0.1:8765; also used by the dashboard Tools card)
 - Icons: `papirus-icon-theme`
 
 ### GTK (`themes/TrueBlack`, `gtk-3.0/`)
@@ -58,7 +62,7 @@ Lead with the conclusion. No deep technical explanations unless I ask.
 ## Install Deps (Ubuntu)
 
 ```bash
-sudo apt install -y i3 feh polybar picom rofi kitty neovim flameshot copyq \
+sudo apt install -y i3 feh polybar picom rofi kitty neovim flameshot \
   xss-lock dunst easyeffects blueman udiskie brightnessctl playerctl lm-sensors \
   fonts-inter fonts-firacode fonts-jetbrains-mono fonts-font-awesome papirus-icon-theme
 ```

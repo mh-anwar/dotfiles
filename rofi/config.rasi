@@ -183,3 +183,6 @@ configuration {
 	me-accept-custom: "Control+MouseDPrimary";
 */
 }
+
+/* Default look for plain `rofi -dmenu` menus (launchers pass their own -theme) */
+@theme "~/.config/rofi/menu.rasi"

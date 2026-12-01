@@ -1,6 +1,6 @@
 # Graphite dark, matching polybar and the dashboard.
 #   Left click   open the app (runs its default action)
-#   Right click  menu of the notification's buttons (rofi)
+#   Right click  button tray with the notification's actions
 #   Middle click dismiss
 #   Super+N      bring back the last notification
 #   Super+Shift+N  dismiss all
@@ -14,15 +14,16 @@
     notification_limit = 5
     indicate_hidden = yes
 
-    font = JetBrainsMono Nerd Font 10
+    font = Inter 10
     markup = full
-    format = "<b>%s</b>\n%b"
+    # small grey app name above the title
+    format = "<span size='small' foreground='#9a9aa3'>%a</span>\n<b>%s</b>\n%b"
     alignment = left
     vertical_alignment = center
     word_wrap = yes
     ellipsize = end
     show_age_threshold = 60
-    show_indicators = yes
+    show_indicators = no
 
     padding = 12
     horizontal_padding = 14
@@ -36,8 +37,10 @@
     icon_position = left
     min_icon_size = 32
     max_icon_size = 48
-    icon_theme = Adwaita
-    enable_recursive_icon_lookup = true
+    # Explicit icon folders: theme lookup picks a Flatpak "hicolor" first and
+    # misses every system app icon (firefox, signal, blueman...).
+    enable_recursive_icon_lookup = false
+    icon_path = /usr/share/icons/hicolor/48x48/apps:/usr/share/icons/hicolor/scalable/apps:/usr/share/icons/hicolor/128x128/apps:/usr/share/icons/hicolor/48x48/status:/usr/share/icons/hicolor/scalable/status:/usr/share/icons/hicolor/48x48/devices:/usr/share/icons/hicolor/scalable/devices:/usr/share/icons/Adwaita/scalable/status:/usr/share/icons/Adwaita/scalable/devices:/usr/share/icons/Adwaita/scalable/places:/usr/share/icons/Adwaita/scalable/mimetypes:/usr/share/pixmaps:/var/lib/flatpak/exports/share/icons/hicolor/scalable/apps:/var/lib/flatpak/exports/share/icons/hicolor/128x128/apps:/home/mohammad/.local/share/icons/hicolor/48x48/apps:/home/mohammad/.local/share/icons/hicolor/128x128/apps:/home/mohammad/.local/share/icons
 
     progress_bar = true
     progress_bar_height = 8
@@ -51,7 +54,7 @@
     sticky_history = yes
     idle_threshold = 120
 
-    dmenu = /usr/bin/rofi -dmenu -i -p Action
+    dmenu = ~/.config/dunst/action-menu.sh
     browser = /usr/bin/xdg-open
     mouse_left_click = do_action, close_current
     mouse_middle_click = close_current
@@ -82,3 +85,26 @@
     history_ignore = yes
     override_pause_level = 60
     format = "<b>%s</b>"
+
+# Notifications with choices (Bluetooth Confirm/Deny, etc.) get a button tray
+# right under them: on-notify.sh -> dunst context menu -> action-menu.sh.
+[action_buttons]
+    summary = "*"
+    script = ~/.config/dunst/on-notify.sh
+
+# Bluetooth pairing info ("Pairing request for ...") stays up for a minute.
+[bt_pairing]
+    appname = blueman
+    body = "Pairing*"
+    timeout = 60
+
+# Shell scripts use notify-send as the app name, which says nothing: skip it.
+[no_app_line]
+    appname = notify-send
+    format = "<b>%s</b>\n%b"
+
+# KDE Connect mirrors phone notifications as "never expire": time them out like
+# the rest (they stay in history, $mod+n).
+[kdeconnect]
+    appname = "KDE Connect"
+    override_dbus_timeout = 10

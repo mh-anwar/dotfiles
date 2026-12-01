@@ -1,0 +1,85 @@
+/* Graphite menu: the default look for every `rofi -dmenu` popup
+ * (deadline, audio, Bluetooth…). Same palette as the dashboard / dunst / polybar.
+ * Launchers that pass their own -theme (app launcher, powermenu) are unaffected. */
+
+/* Single click picks an item (rofi's default needs a double-click). */
+configuration {
+    me-select-entry: "";
+    me-accept-entry: "MousePrimary";
+    show-icons:      false; /* menus have no icons; the app launcher passes -show-icons */
+}
+
+* {
+    bg:        #18181b;
+    bg-alt:    #232327;
+    bg-sel:    #2e2e33;
+    fg:        #ececef;
+    fg-dim:    #8b8b94;
+    accent:    #8ab4f8;
+    border:    #2e2e33;
+
+    font:             "Inter 12";
+    background-color: transparent;
+    text-color:       @fg;
+}
+
+window {
+    location:         center;
+    anchor:           center;
+    width:            560px;
+    background-color: @bg;
+    border:           1px;
+    border-color:     @border;
+    border-radius:    14px;
+    padding:          18px;
+}
+
+mainbox {
+    spacing:  12px;
+    children: [ "inputbar", "message", "listview" ];
+}
+
+inputbar {
+    padding:          10px 14px;
+    border-radius:    10px;
+    background-color: @bg-alt;
+    spacing:          10px;
+    children:         [ "prompt", "entry" ];
+}
+prompt {
+    text-color: @accent;
+    font:       "Inter Semi-Bold 12";
+}
+entry {
+    placeholder:       "Type to search";
+    placeholder-color: @fg-dim;
+    cursor:            text;
+}
+
+message {
+    padding: 0 4px;
+}
+textbox {
+    text-color: @fg-dim;
+    font:       "Inter 11";
+    markup:     true;
+}
+
+listview {
+    lines:        8;
+    fixed-height: false;
+    dynamic:      true;
+    scrollbar:    false;
+    spacing:      2px;
+}
+element {
+    padding:       9px 14px;
+    border-radius: 8px;
+    spacing:       10px;
+}
+element normal.normal, element alternate.normal { background-color: transparent; text-color: @fg; }
+element normal.active, element alternate.active { background-color: transparent; text-color: @accent; }
+element selected.normal { background-color: @bg-sel; text-color: @fg; }
+element selected.active { background-color: @bg-sel; text-color: @accent; }
+element-icon { size: 18px; }
+element-text { text-color: inherit; vertical-align: 0.5; }

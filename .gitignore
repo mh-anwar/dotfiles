@@ -15,6 +15,9 @@
 !picom/
 !kitty/
 !dashboard/
+!notifyd/
 dashboard/__pycache__/
 !gtk-4.0/
 gtk-3.0/bookmarks
+__pycache__/
+*.bak-dictate
