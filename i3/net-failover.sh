@@ -9,26 +9,50 @@
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/net-failover.lock"; flock -n 9 || exit 0 # one instance only
 
 HOTSPOT="Giedi Prime"
-CHECK=10 # seconds between checks
-STRIKES=3 # failed checks in a row before switching
+CHECK=60      # seconds between checks while the internet works
+SUSPECT=10    # ...and while it looks down (so a dead network is still caught in ~30 s)
+STRIKES=3     # failed checks in a row before switching
+PROBE=http://connectivity-check.ubuntu.com/  # NetworkManager's own check URL (HTTP 204, empty body)
 
 say() { notify-send -a osd -i network-wireless -h string:x-canonical-private-synchronous:net-failover "Network" "$1"; }
 current() { nmcli -t -f NAME,TYPE con show --active | awk -F: '$2=="802-11-wireless"{print $1; exit}'; }
-visible() { nmcli -t -f SSID dev wifi list --rescan auto 2>/dev/null | grep -qxF "$1"; }
+# Saved connection names can differ from the network's SSID: look the SSID up
+ssid_of() { nmcli -g 802-11-wireless.ssid connection show "$1" 2>/dev/null; }
+visible() {
+    local ssid; ssid=$(ssid_of "$1"); ssid=${ssid:-$1}
+    nmcli -t -f SSID dev wifi list --rescan auto 2>/dev/null | grep -qxF "$ssid"
+}
+# full / portal / none. NetworkManager's own connectivity checking is switched off
+# on this machine (its cached state just says "full" whenever there's a route), so
+# probe ourselves: one tiny HTTP request a minute (~1.4k/day, ~0 bytes of body),
+# never on the metered hotspot.
+connectivity() {
+    if [[ $(busctl get-property org.freedesktop.NetworkManager /org/freedesktop/NetworkManager \
+            org.freedesktop.NetworkManager ConnectivityCheckEnabled 2>/dev/null) == "b true" ]]; then
+        nmcli -g CONNECTIVITY general 2>/dev/null   # cached by NM, no request from us
+        return
+    fi
+    local code
+    code=$(curl -s -o /dev/null -m 6 -w '%{http_code}' "$PROBE" 2>/dev/null)
+    case $code in
+        204) echo full ;;
+        000 | "") echo none ;;
+        *) echo portal ;;  # redirect / login page instead of the empty 204
+    esac
+}
 
 strikes=0 venue="" retry_at=0 backoff=300 portal_told=""
-while sleep "$CHECK"; do
+while sleep $((strikes ? SUSPECT : CHECK)) 9>&-; do  # (9>&-: a leftover sleep mustn't hold the lock)
     [[ $(nmcli radio wifi) == enabled ]] || { strikes=0; continue; }
     net=$(current)
     [[ -n $net ]] || { strikes=0; continue; } # not connected: NetworkManager handles it
-    state=$(nmcli networking connectivity check 2>/dev/null)
 
     if [[ $net == "$HOTSPOT" ]]; then
         strikes=0
         # Time to give the previous network another chance?
         if [[ -n $venue ]] && ((SECONDS >= retry_at)) && visible "$venue"; then
             if nmcli con up "$venue" >/dev/null 2>&1 && sleep 8 &&
-                [[ $(nmcli networking connectivity check) == full ]]; then
+                [[ $(connectivity) == full ]]; then
                 say "Back on $venue"
                 venue="" backoff=300
             else
@@ -40,6 +64,7 @@ while sleep "$CHECK"; do
         continue
     fi
 
+    state=$(connectivity)
     case $state in
         full) strikes=0 portal_told="" ;;
         portal)

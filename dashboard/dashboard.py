@@ -311,15 +311,77 @@ DND = (SESSION_BUS, "org.freedesktop.Notifications", "/org/freedesktop/Notificat
 
 # ── hardware: backlight + volume ─────────────────────────────────────────────
 
+class ExternalBrightness:
+    """External monitors' brightness over DDC/CI (ddcutil; /dev/i2c-* access via
+    the ddcutil udev rule). DDC is slow (~0.3 s per monitor), so one worker
+    thread applies only the latest requested value. Monitors are re-detected
+    after a failure or every 5 minutes (hotplug)."""
+    REDETECT = 300
+
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.target, self.buses, self.detected = None, [], 0
+        if shutil.which("ddcutil"):
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def set(self, pct):
+        with self.cv:
+            self.target = pct
+            self.cv.notify()
+
+    # Panels known to have no DDC/CI support (avoids 10 s timeout loops)
+    NO_DDC_EDID = (b"G2723HN",)
+
+    def _detect(self):
+        # Discover HDMI I2C buses directly from sysfs instead of `ddcutil detect`:
+        # probing DisplayPort I2C/AUX buses knocks the USB-C MST hub into SST mirror mode.
+        buses = []
+        for path in sorted(glob.glob("/sys/class/drm/card*-HDMI-*/ddc")):
+            try:
+                conn_dir = os.path.dirname(path)
+                status = open(os.path.join(conn_dir, "status")).read().strip()
+                if status != "connected":
+                    continue
+                edid = open(os.path.join(conn_dir, "edid"), "rb").read()
+                if any(tag in edid for tag in self.NO_DDC_EDID):
+                    continue
+                m = re.search(r"i2c-(\d+)$", os.path.realpath(path))
+                if m and m.group(1) not in buses:
+                    buses.append(m.group(1))
+            except OSError:
+                pass
+        self.buses = buses
+        self.detected = time.monotonic()  # re-checked after REDETECT or failure
+
+    def _run(self):
+        while True:
+            with self.cv:
+                while self.target is None:
+                    self.cv.wait()
+                pct, self.target = self.target, None
+            if time.monotonic() - self.detected > self.REDETECT:
+                self._detect()
+            for bus in list(self.buses):
+                try:
+                    ok = subprocess.run(["ddcutil", "--bus", bus, "--noverify", "setvcp", "10", str(pct)],
+                                        capture_output=True, timeout=10).returncode == 0
+                except (OSError, subprocess.TimeoutExpired):
+                    ok = False
+                if not ok:
+                    self.detected = 0  # re-detect on the next change
+
+
 class Backlight:
     """Writes /sys directly (user is in the video group). Percent is
-    perceptual (squared), and 0% is a dim-but-on floor, never black."""
+    perceptual (squared), and 0% is a dim-but-on floor, never black.
+    External monitors follow the same percent over DDC/CI."""
     DIR = "/sys/class/backlight/amdgpu_bl1"
     EXP, FLOOR = 2, 1500
 
     def __init__(self):
         with open(f"{self.DIR}/max_brightness") as f:
             self.max = int(f.read())
+        self.external = ExternalBrightness()
 
     def raw(self):
         with open(f"{self.DIR}/brightness") as f:
@@ -337,6 +399,7 @@ class Backlight:
                 f.write(str(raw))
         except OSError:  # not writable? fall back to logind via brightnessctl
             spawn("brightnessctl", "-d", "amdgpu_bl1", "-q", "set", str(raw))
+        self.external.set(pct)
         return pct
 
 
@@ -423,7 +486,8 @@ class I3:
             self.last_ws = focused["name"]
         if any(w["name"] == DASH_WS for w in workspaces):
             self._evict(self.ask(4))
-        shown = any(w["name"] == DASH_WS and w["visible"] and w["output"] == OUTPUT for w in workspaces)
+        # Workspace 0 falls back to an external screen when the lid is closed
+        shown = any(w["name"] == DASH_WS and w["visible"] for w in workspaces)
         if shown != self.visible:
             self.visible = shown
             self.on_visible(shown)
@@ -671,27 +735,42 @@ def read_procs():
     return procs
 
 
-def memory_hogs(n=5):
-    """Top n apps by memory, [(name, mb)]. Processes are grouped by executable
-    so Firefox's many content processes count as one app. Uses PSS where we can
-    read it (shared pages split fairly, so groups aren't double-counted), RSS
-    for other users' processes."""
+def app_name(pid, comm):
+    """Processes are grouped by executable so Firefox's many content processes
+    count as one app."""
+    try:
+        name = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:  # sandboxed (e.g. Firefox content) or another user's
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                name = f.read().split(b"\0")[0].decode(errors="replace") or comm
+        except OSError:
+            name = comm
+    name = os.path.basename(name).removesuffix("-bin").removesuffix(".exe")
+    if re.fullmatch(r"[\d.]+", name):  # versioned binary: the process name says what it is
+        name = comm
+    if re.fullmatch(r"python[\d.]*", name):  # name Python apps by their script, not "python3.14"
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = f.read().decode(errors="replace").split("\0")[1:]
+            arg = next((a for a in args if a and not a.startswith("-")), "")
+            if args and args[0] == "-m" and len(args) > 1:
+                arg = args[1]
+            name = os.path.basename(arg).removesuffix(".py") or "python"
+        except OSError:
+            name = "python"
+    return AGENTS.get(name, name)  # same names as the Agents tile
+
+
+def memory_hogs(n=5, procs=None):
+    """Top n apps by memory, [(name, mb, [(pid, start)])]. Uses PSS where we
+    can read it (shared pages split fairly, so groups aren't double-counted),
+    RSS for other users' processes."""
     apps, pids, me = collections.Counter(), collections.defaultdict(list), os.getpid()
-    for pid, (comm, _ppid, _cpu, start, rss) in read_procs().items():
+    for pid, (comm, _ppid, _cpu, start, rss) in (procs or read_procs()).items():
         if not rss or pid == me:
             continue  # kernel threads
-        try:
-            name = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
-        except OSError:  # sandboxed (e.g. Firefox content) or another user's
-            try:
-                with open(f"/proc/{pid}/cmdline", "rb") as f:
-                    name = f.read().split(b"\0")[0].decode(errors="replace") or comm
-            except OSError:
-                name = comm
-        name = os.path.basename(name).removesuffix("-bin").removesuffix(".exe")
-        if re.fullmatch(r"[\d.]+", name):  # versioned binary: the process name says what it is
-            name = comm
-        name = AGENTS.get(name, name)  # same names as the Agents tile
+        name = app_name(pid, comm)
         try:
             with open(f"/proc/{pid}/smaps_rollup") as f:
                 rss = next(int(l.split()[1]) * 1024 for l in f if l.startswith("Pss:"))
@@ -700,6 +779,82 @@ def memory_hogs(n=5):
         apps[name] += rss
         pids[name].append((pid, start))
     return [(name, b / MB, pids[name]) for name, b in apps.most_common(n)]
+
+
+HOT_PCT = 80      # % of one core
+HOT_AFTER = 120   # s before a busy process is listed
+HOT_NOTIFY = 300  # s before it also gets a notification
+
+
+class CpuHogWatch:
+    """Processes pinning a CPU core. The System meter averages every core, so
+    one stuck process (100% of 1 of 16) barely moves it while the fan screams.
+    Samples per-process CPU ticks; a process is hot once it has stayed at
+    HOT_PCT of a core for HOT_AFTER seconds. Kernel threads are skipped."""
+
+    def __init__(self):
+        self.prev, self.t = {}, None
+        self.since = {}  # (pid, start) -> monotonic time it became hot
+        self.notified = set()
+
+    def snapshot(self):
+        now, me = time.monotonic(), os.getpid()
+        procs = read_procs()
+        cur = {(pid, st): (comm, cpu) for pid, (comm, _pp, cpu, st, rss) in procs.items() if rss and pid != me}
+        hot = []
+        if self.t is not None and now > self.t:
+            dt = now - self.t
+            boot = time.clock_gettime(time.CLOCK_BOOTTIME)
+            for key, (comm, cpu) in cur.items():
+                if key not in self.prev:
+                    continue
+                pct = 100 * (cpu - self.prev[key]) / HZ / dt
+                if pct < HOT_PCT:
+                    self.since.pop(key, None)
+                    continue
+                if key not in self.since:  # first sight: backdate if it's been busy all along
+                    age = boot - key[1] / HZ
+                    busy = cpu / HZ
+                    self.since[key] = now - (min(age, busy) if age > 0 and busy / age >= HOT_PCT / 100 else 0)
+                held = now - self.since[key]
+                if held >= HOT_AFTER:
+                    hot.append({"pid": key[0], "start": key[1], "name": AGENTS.get(comm, comm),
+                                "pct": pct, "held": held, "notify": held >= HOT_NOTIFY and key not in self.notified})
+                    if held >= HOT_NOTIFY:
+                        self.notified.add(key)
+        self.since = {k: v for k, v in self.since.items() if k in cur}
+        self.notified &= cur.keys()
+        self.prev, self.t = {k: v[1] for k, v in cur.items()}, now
+        return sorted(hot, key=lambda h: -h["pct"])
+
+
+class ComputeWatch:
+    """The Compute tab: top apps by memory and by CPU. CPU is the change in
+    each process's ticks since the last call (or over 1 s when that is stale),
+    summed per app, in % of one core (100% = a full core, like top)."""
+
+    def __init__(self):
+        self.prev = None  # ({(pid, start): ticks}, monotonic time)
+
+    def snapshot(self, n=5):
+        procs, now = read_procs(), time.monotonic()
+        if self.prev is None or now - self.prev[1] > 30:
+            self.prev = ({(pid, p[3]): p[2] for pid, p in procs.items()}, now)
+            time.sleep(1)
+            procs, now = read_procs(), time.monotonic()
+        prev, then = self.prev
+        dt = max(now - then, 0.1)
+        cpu, pids, me = collections.Counter(), collections.defaultdict(list), os.getpid()
+        for pid, (comm, _pp, ticks, start, rss) in procs.items():
+            if not rss or pid == me:
+                continue
+            name = app_name(pid, comm)
+            pids[name].append((pid, start))
+            used = ticks - prev.get((pid, start), ticks)
+            if used > 0:
+                cpu[name] += 100 * used / HZ / dt
+        self.prev = ({(pid, p[3]): p[2] for pid, p in procs.items()}, now)
+        return memory_hogs(n, procs), [(name, pct, pids[name]) for name, pct in cpu.most_common(n)]
 
 
 def print_queue():
@@ -1284,8 +1439,12 @@ class Osd(Gtk.Window):
         # Rounded corners: an RGBA window (picom composites it) whose corners
         # stay empty; the body is painted as a rounded rect in _paint_body.
         visual = self.get_screen().get_rgba_visual()
-        if visual:
+        if visual and self.get_screen().is_composited():
             self.set_visual(visual)
+        else:
+            self._shaped_size = (0, 0)
+            self.connect("size-allocate", self._apply_shape)
+            self.connect("realize", lambda *_: self._apply_shape(self, self.get_allocation()))
         self.set_app_paintable(True)
         self.connect("draw", self._paint_body)
         self.alert = False
@@ -1324,10 +1483,23 @@ class Osd(Gtk.Window):
         self.value.set_text("")
         self._present(alert)
 
+    def _apply_shape(self, _w, alloc):
+        w, h = alloc.width, alloc.height
+        if w <= 1 or h <= 1 or (w, h) == self._shaped_size or not self.get_realized():
+            return
+        self._shaped_size = (w, h)
+        surf = cairo.ImageSurface(cairo.FORMAT_A1, w, h)
+        cr = cairo.Context(surf)
+        rounded_rect(cr, 0, 0, w, h, RADIUS)
+        cr.fill()
+        self.shape_combine_region(Gdk.cairo_region_create_from_surface(surf))
+
     def _paint_body(self, _w, cr):
-        cr.set_operator(0)  # CLEAR: transparent corners
-        cr.paint()
-        cr.set_operator(2)  # OVER
+        composited = self.get_screen().is_composited()
+        if composited:
+            cr.set_operator(0)  # CLEAR: transparent corners
+            cr.paint()
+            cr.set_operator(2)  # OVER
         w, h = self.get_allocated_width(), self.get_allocated_height()
         # 1px edge + lighter body, matching dunst, so it stands out on dark windows
         cr.set_source_rgb(*rgb(C["red"] if self.alert else "#4a4a52"))
@@ -1407,10 +1579,7 @@ class PowerAuto:
             first = self.full_on_ac is None
             self.full_on_ac = full_on_ac
             current = dbus_get(*PROFILE)
-            if full_on_ac and current != "performance":
-                dbus_set(*PROFILE, GLib.Variant("s", "performance"))
-                spawn("notify-send", "-a", "power", "-u", "low", "Performance mode", "Plugged in and fully charged")
-            elif on_battery and current == "performance" and not first:
+            if on_battery and current == "performance" and not first:
                 dbus_set(*PROFILE, GLib.Variant("s", "balanced"))
                 spawn("notify-send", "-a", "power", "-u", "low", "Balanced mode", "Running on battery")
             if self.on_change:
@@ -1747,7 +1916,8 @@ class Dashboard(Gtk.Window):
 
     def _refresh_system(self):
         p = self.cpu.percent()
-        self.meters["CPU"].set(p / 100, f"{p:.0f}%")
+        top = self.hot[0] if self.hot else None
+        self.meters["CPU"].set(p / 100, f"{top['name']} {top['pct']:.0f}%  ·  {p:.0f}%" if top else f"{p:.0f}%")
         mi = meminfo()
         used = mi["MemTotal"] - mi["MemAvailable"]
         self.meters["Memory"].set(used / mi["MemTotal"], f"{used / 1024:.1f} / {mi['MemTotal'] / 1024:.0f} GB")
@@ -1838,6 +2008,51 @@ class Dashboard(Gtk.Window):
 
     MAX_AGENTS = 4
 
+    # busy CPU -----------------------------------------------------------------
+    def _build_hot(self):
+        t, self.hot_box = self._section("Busy CPU", label("pinning a core", "sub", xalign=1.0))
+        self.hot_sec = t
+        t.show_all()  # children visible; the section itself shows only when needed
+        t.hide()
+        t.set_no_show_all(True)
+        self.hot_rows, self.hot = {}, []
+        self.hot_watch = CpuHogWatch()
+        self.hot_job = Job(self.hot_watch.snapshot, self._apply_hot)
+        # Always on, even while the dashboard is hidden: it also notifies.
+        GLib.timeout_add_seconds(10, lambda: self.hot_job.kick() or True)
+        self.hot_job.kick()
+        return t
+
+    def _apply_hot(self, hot):
+        self.hot = hot
+        if [h["pid"] for h in hot] != list(self.hot_rows):
+            for child in self.hot_box.get_children():
+                self.hot_box.remove(child)
+                child.destroy()
+            self.hot_rows = {}
+            for h in hot:
+                row = KillRow(h["name"], None,
+                              lambda pid=h["pid"], st=h["start"]: Job(lambda: kill_procs([(pid, st)]),
+                                                                       lambda _r: self.hot_job.kick()).kick())
+                try:
+                    with open(f"/proc/{h['pid']}/cmdline", "rb") as f:
+                        row.set_tooltip_text(f.read().replace(b"\0", b" ").decode(errors="replace")[:160])
+                except OSError:
+                    pass
+                self.hot_rows[h["pid"]] = row
+                self.hot_box.pack_start(row, False, False, 0)
+            self.hot_box.show_all()
+        for h in hot:
+            self.hot_rows[h["pid"]].show_state("alert", f"{h['pct']:.0f}% of a core  ·  {age_text(h['held'])}")
+            if h["notify"]:
+                notify(f"{h['name']} is pinning a CPU core",
+                       f"{h['pct']:.0f}% for {age_text(h['held'])}. Stop it from the dashboard ($mod+`).")
+        if hot:
+            self.hot_sec.show()
+        else:
+            self.hot_sec.hide()
+        self._sync_empty()
+
     # servers ------------------------------------------------------------------
     def _build_servers(self):
         self.servers_meta = label("", "sub", xalign=1.0)
@@ -1900,27 +2115,31 @@ class Dashboard(Gtk.Window):
         head = css(Gtk.Box(spacing=4), "tile-head")
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120)
         self.tabs = {}
-        for key, title in (("services", "Running"), ("hogs", "Memory"), ("print", "Print")):
+        for key, title in (("services", "Running"), ("hogs", "Compute"), ("print", "Print")):
             b = css(Gtk.Button(label=title), "tab")
             b.set_relief(Gtk.ReliefStyle.NONE)
             b.connect("clicked", lambda _b, k=key: self._show_tab(k))
             self.tabs[key] = b
             head.pack_start(b, False, False, 0)
         self.tab_meta = Gtk.Stack()
-        self.hogs_meta = label("", "sub", xalign=1.0)
         self.tab_meta.add_named(Gtk.Box(), "services")
-        self.tab_meta.add_named(self.hogs_meta, "hogs")
+        self.tab_meta.add_named(Gtk.Box(), "hogs")
         self.print_meta = label("", "sub", xalign=1.0)
         self.tab_meta.add_named(self.print_meta, "print")
         head.pack_end(self.tab_meta, False, False, 0)
         t.pack_start(head, False, False, 0)
         t.pack_start(self.stack, True, True, 0)
 
-        hogs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.hog_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        hogs.pack_start(self.hog_box, False, False, 0)
-        self.hog_rows = {}  # name -> KillRow
-        self.hogs_job = Job(memory_hogs, self._apply_hogs)  # ~1 s of /proc reads: off the UI thread
+        hogs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.mem_meta = label("", "sub", xalign=1.0)
+        sec, self.mem_box = self._section("Memory", self.mem_meta)
+        hogs.pack_start(sec, False, False, 0)
+        self.cpu_meta = label("", "sub", xalign=1.0)
+        sec, self.cpu_box = self._section("CPU", self.cpu_meta)
+        hogs.pack_start(sec, False, False, 0)
+        self.mem_rows, self.cpu_rows, self.hog_pids = {}, {}, {}  # name -> KillRow / [(pid, start)]
+        self.compute = ComputeWatch()
+        self.hogs_job = Job(self.compute.snapshot, self._apply_hogs)  # ~1 s of /proc reads: off the UI thread
 
         prints = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.print_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -1945,6 +2164,7 @@ class Dashboard(Gtk.Window):
         self.tab = "services"
         set_class(self.tabs["services"], "active", True)
         svc.set_spacing(14)
+        svc.pack_start(self._build_hot(), False, False, 0)
         svc.pack_start(self._build_agents(), False, False, 0)
         svc.pack_start(self._build_servers(), False, False, 0)
         self.empty_lbl = label("Nothing running", "sub")
@@ -2011,7 +2231,7 @@ class Dashboard(Gtk.Window):
     def _sync_empty(self):
         if not hasattr(self, "stopped_btn"):
             return
-        anything = (self.agents_sec.get_visible() or self.servers_sec.get_visible()
+        anything = (self.hot_sec.get_visible() or self.agents_sec.get_visible() or self.servers_sec.get_visible()
                     or any(r.on or r.busy for r in self._service_rows()))
         self.empty_lbl.set_visible(not anything)
 
@@ -2060,24 +2280,36 @@ class Dashboard(Gtk.Window):
         if key == "print":
             self.print_job.kick()
 
-    def _apply_hogs(self, hogs):
-        if [h[0] for h in hogs] != list(self.hog_rows):
-            for child in self.hog_box.get_children():
-                self.hog_box.remove(child)
-                child.destroy()
-            self.hog_rows = {}
-            for name, _mb, _pids in hogs:
-                row = KillRow(name, None, lambda n=name: self._kill_hog(n))
-                row.kill.set_tooltip_text("Stop all its processes")
-                self.hog_rows[name] = row
-                self.hog_box.pack_start(row, False, False, 0)
-            self.hog_box.show_all()
-        self.hog_pids = {name: pids for name, _mb, pids in hogs}
-        for name, mb, pids in hogs:
-            self.hog_rows[name].show_state("alert" if mb >= 4096 else "on" if mb >= 1024 else "off",
-                                           f"{len(pids)} proc  ·  {human(mb)}" if len(pids) > 1 else human(mb))
-        total = sum(mb for _n, mb, _p in hogs)
-        self.hogs_meta.set_text(f"{human(total)} in top 5")
+    def _hog_rows(self, box, rows, items):
+        """Rebuild a Compute list when its order changes; returns the rows."""
+        if [i[0] for i in items] == list(rows):
+            return rows
+        for child in box.get_children():
+            box.remove(child)
+            child.destroy()
+        rows = {}
+        for name, _v, _pids in items:
+            row = KillRow(name, None, lambda n=name: self._kill_hog(n))
+            row.kill.set_tooltip_text("Stop all its processes")
+            rows[name] = row
+            box.pack_start(row, False, False, 0)
+        box.show_all()
+        return rows
+
+    def _apply_hogs(self, snap):
+        mem, cpu = snap
+        self.hog_pids = {name: pids for name, _v, pids in mem + cpu}
+        procs = lambda pids: f"{len(pids)} proc  ·  " if len(pids) > 1 else ""
+        self.mem_rows = self._hog_rows(self.mem_box, self.mem_rows, mem)
+        for name, mb, pids in mem:
+            self.mem_rows[name].show_state("alert" if mb >= 4096 else "on" if mb >= 1024 else "off",
+                                           procs(pids) + human(mb))
+        self.mem_meta.set_text(f"{human(sum(mb for _n, mb, _p in mem))} in top 5")
+        self.cpu_rows = self._hog_rows(self.cpu_box, self.cpu_rows, cpu)
+        for name, pct, pids in cpu:
+            self.cpu_rows[name].show_state("alert" if pct >= HOT_PCT else "on" if pct >= 25 else "off",
+                                           procs(pids) + f"{pct:.0f}%")
+        self.cpu_meta.set_text("100% = one core")
 
     def _kill_hog(self, name):
         pids = self.hog_pids.get(name, [])
@@ -2398,13 +2630,15 @@ class Dashboard(Gtk.Window):
 
 
 def output_geometry(name):
-    out = subprocess.run(["xrandr", "--query"], capture_output=True, text=True).stdout
+    out = subprocess.run(["xrandr", "--current"], capture_output=True, text=True).stdout
     for line in out.splitlines():
         if line.startswith(name + " ") and " connected" in line:
             m = re.search(r"(\d+)x(\d+)\+(\d+)\+(\d+)", line)
             if m:
                 return tuple(map(int, m.groups()))
-    return None
+    # Laptop screen off (lid closed): use the primary output instead
+    m = re.search(r" connected primary (\d+)x(\d+)\+(\d+)\+(\d+)", out)
+    return tuple(map(int, m.groups())) if m else None
 
 
 def main():

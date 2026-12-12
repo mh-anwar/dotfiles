@@ -40,6 +40,7 @@ bindsym $mod+d exec --no-startup-id $HOME/.config/rofi/scripts/launcher_dune_ran
 bindsym $mod+c exec --no-startup-id ~/.config/rofi/scripts/clipboard-menu.sh # Clipboard history
 
 focus_follows_mouse no
+workspace_auto_back_and_forth yes
 
 # When an app asks to be brought forward (e.g. you clicked its notification),
 # switch to it even if it's on another workspace. Default only marks it urgent.
@@ -68,6 +69,12 @@ bindsym $mod+Shift+Left move left
 bindsym $mod+Shift+Down move down
 bindsym $mod+Shift+Up move up
 bindsym $mod+Shift+Right move right
+
+# move focused workspace to another monitor
+bindsym $mod+Ctrl+Left move workspace to output left
+bindsym $mod+Ctrl+Right move workspace to output right
+bindsym $mod+Ctrl+j move workspace to output left
+bindsym $mod+Ctrl+semicolon move workspace to output right
 
 # split in horizontal orientation
 bindsym $mod+h split h
@@ -193,13 +200,16 @@ for_window [window_role="task_dialog"] floating enable
 ## Startup ##
 #############
 exec --no-startup-id /usr/libexec/gsd-xsettings # Gnome theming script (fixes dark mode issues, various UI glitches)
-exec_always --no-startup-id picom --config $HOME/.config/picom/picom.conf -b
-#exec --no-startup-id feh --bg-scale $HOME/.config/i3/blackhole.jpg $HOME/.config/i3/dune2.jpg $HOME/.config/i3/stormLookout.jpg # Feh for wallpaper management
-exec --no-startup-id feh --bg-scale $HOME/.config/i3/stormtrooperblue.jpg $HOME/.config/i3/lockscreen.png $HOME/.config/i3/oldworm.jpg
+exec_always --no-startup-id xrdb -merge $HOME/.Xresources
+exec_always --no-startup-id xset r rate 220 45
+# picom disabled for lower GPU/VRAM usage (amdgpu TearFree prevents tearing)
+# exec_always --no-startup-id picom --config $HOME/.config/picom/picom.conf -b
 exec --no-startup-id nm-applet # Network manager applet
 exec --no-startup-id ~/.config/notifyd/notifyd.py # Notifications: graphite cards, buttons inside (replaces dunst)
 
+# Wallpapers are set by monitors.sh after xrandr finishes
 exec_always --no-startup-id $HOME/.config/i3/monitors.sh
+exec_always --no-startup-id $HOME/.config/i3/display-watch.sh # Re-layout on lid close/open and monitor plug/unplug
 exec_always --no-startup-id $HOME/.config/i3/one-per-monitor.py # One window per monitor, spill new ones to the right
 exec_always --no-startup-id pkill -f '[p]ython3 .*popup-dim.py'; $HOME/.config/i3/popup-dim.py # Dim the screen behind a focused popup (picom _POPUP_DIM rule)
 
@@ -207,26 +217,32 @@ exec firefox # Start Firefox on login
 exec --no-startup-id blueman-applet # Bluetooth manager
 exec --no-startup-id ~/.config/i3/bt-watchdog.sh # kills blueman window if it freezes
 exec --no-startup-id ~/.config/i3/net-failover.sh # Wi-Fi with no internet -> phone hotspot (Giedi Prime)
-exec --no-startup-id flameshot # Screenshot tool
-exec --no-startup-id kdeconnect-indicator # KDE Connect to phone applet
-exec --no-startup-id ~/.config/i3/kdeconnect-received.sh # "Received from phone" notification with Open buttons
+exec --no-startup-id ~/.config/i3/battery-watch.py # Third-party battery: unsafe-reading alerts + discharge meter (report: battery-watch.py report)
+exec --no-startup-id ~/.config/i3/health-watch.py # Hardware watchdog: fan/heat/memory/disk/SSD SMART/kernel errors -> critical notification (status: health-watch.py status)
+exec --no-startup-id env QT_ENABLE_HIGHDPI_SCALING=0 QT_AUTO_SCREEN_SCALE_FACTOR=0 flameshot # Screenshot tool (disable Qt6 HiDPI scaling so multi-monitor coords stay 1:1)
 exec --no-startup-id ~/.config/i3/clipd.py # Clipboard history (last 100, $mod+c to pick)
 exec_always --no-startup-id $HOME/.config/polybar/launch.sh
 exec_always --no-startup-id $HOME/.config/dashboard/launch.sh # Desktop dashboard on the laptop screen
 exec --no-startup-id /usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1 # Password prompts for GUI apps
 exec --no-startup-id udiskie --automount --notify --smart-tray # Auto-mount USB drives
-exec --no-startup-id flatpak run com.github.wwmm.easyeffects --service-mode # Mic cleanup / speaker EQ
-# Lock after 10 min idle, unless audio is playing or a window is fullscreen.
-# Lock-on-suspend is handled by the betterlockscreen@ system service.
+exec --no-startup-id flatpak run com.github.wwmm.easyeffects --service-mode --hide-window # Mic cleanup / speaker EQ (background, no window)
+exec --no-startup-id ~/.config/i3/mic-guard.sh # Keeps mic level at 38% and app mic streams at 100% (undoes accidental changes / app auto-gain)
+exec_always --no-startup-id ~/.config/i3/audio-policy.py # Zyfer default output on connect + plugged-in mic always preferred
+exec --no-startup-id ~/.config/i3/bt-reconnect.sh # Bluetooth adapter back (service restart / resume) -> power on + reconnect trusted mouse/headset
+# Lock after 10 min idle (unless audio is playing or a window is fullscreen) and before
+# suspend; all locking goes through lock.sh (see its header).
 exec --no-startup-id xset s 600 600
-exec --no-startup-id xss-lock --ignore-sleep -- $HOME/.config/i3/lock-if-idle.sh
+# Screen only powers off while locked (lock.sh sets/restores DPMS), never mid-video.
+exec --no-startup-id xset dpms 0 0 0
+exec --no-startup-id xss-lock --transfer-sleep-lock -- $HOME/.config/i3/lock.sh
+exec --no-startup-id $HOME/.config/i3/lock.sh render # Pre-render the blurred lock image into tmpfs
 exec keepassxc
 # Keybindings to execute screenshot
-bindsym --release Print exec flameshot gui
-bindsym shift+Print exec flameshot gui
+bindsym --release Print exec --no-startup-id env QT_ENABLE_HIGHDPI_SCALING=0 QT_AUTO_SCREEN_SCALE_FACTOR=0 flameshot gui
+bindsym shift+Print exec --no-startup-id env QT_ENABLE_HIGHDPI_SCALING=0 QT_AUTO_SCREEN_SCALE_FACTOR=0 flameshot gui
 
 # Lock screen binding
-bindsym $mod+shift+p exec $HOME/.config/i3/i3lock-multimonitor/lock -i "$HOME/.config/i3/storm.jpg"
+bindsym $mod+shift+p exec --no-startup-id $HOME/.config/i3/lock.sh now
 
 # Brightness keys
 # The explicit device avoids accidentally changing a keyboard LED.
@@ -240,20 +256,21 @@ exec --no-startup-id xinput set-prop "ETPS/2 Elantech Touchpad" "libinput Tappin
 # Toggle Docker on/off
 bindsym $mod+Ctrl+d exec --no-startup-id $HOME/.config/i3/docker-toggle.sh
 
-workspace 0 output eDP
+# Toggle warm night-light across all monitors
+bindsym $mod+Shift+w exec --no-startup-id $HOME/.config/i3/night-light.sh toggle
+
+workspace 0 output eDP DisplayPort-1 DisplayPort-2
 # The dashboard is a real window living on workspace 0, which keeps 0 open.
 assign [class="^Dashboard$"] number 0
 no_focus [class="^Dashboard$"]
-workspace 1 output eDP
-workspace 2 output DisplayPort-0
-workspace 3 output HDMI-A-0
+# Workspaces 1, 2, 3… → screens left→right; written by monitors.sh (port names change)
+include ~/.cache/i3/workspaces.conf
 
 ##############
 ## Disabled ##
 ##############
 # exec --no-startup-id xss-lock --transfer-sleep-lock -- i3lock --nofork
 #bindsym $mod+d focus child
-#exec_always --no-startup-id dunst -config ~/.config/dunst/dunstrc
 
 # Dictation (toggle): record, then transcribe locally with Whisper and type
 bindsym $mod+Shift+d exec --no-startup-id ~/.local/bin/dictate

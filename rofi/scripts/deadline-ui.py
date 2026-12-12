@@ -3,6 +3,8 @@
 All reads/writes go through deadline.sh so polybar, the dashboard and the
 warnings keep using one list. Esc or the close button closes it."""
 
+import cairo
+import math
 import os
 import re
 import subprocess
@@ -21,7 +23,7 @@ PRESETS = ("+24 hours", "+36 hours", "tomorrow 12:00", "fri 23:59")
 CSS = b"""
 /* Popup card: rounded, opaque, light hairline edge (window corners outside it stay empty) */
 window.rounded { background: transparent; }
-.card { background: #18181b; border: 1px solid alpha(white, 0.14); border-radius: 14px; }
+.card { background: #18181b; border: 1px solid alpha(white, 0.14); border-radius: 10px; }
 window { background: #18181b; color: #ececef; font-family: Inter; font-size: 11pt; }
 .title { font-size: 15pt; font-weight: 600; }
 .dim { color: #8b8b94; }
@@ -86,6 +88,10 @@ class Deadlines(Gtk.Window):
             self.set_visual(vis)
             self.set_app_paintable(True)
             self.get_style_context().add_class("rounded")
+        else:
+            self._shaped_size = (0, 0)
+            self.connect("size-allocate", self._apply_shape)
+            self.connect("realize", lambda *_: self._apply_shape(self, self.get_allocation()))
         card = Gtk.Box()
         card.get_style_context().add_class("card")
         self.add(card)
@@ -196,6 +202,23 @@ class Deadlines(Gtk.Window):
             self.when.grab_focus()
         else:
             self.add_deadline()
+
+    def _apply_shape(self, _w, alloc):
+        w, h = alloc.width, alloc.height
+        if w <= 1 or h <= 1 or (w, h) == self._shaped_size or not self.get_realized():
+            return
+        self._shaped_size = (w, h)
+        r = 10
+        surf = cairo.ImageSurface(cairo.FORMAT_A1, w, h)
+        cr = cairo.Context(surf)
+        cr.new_sub_path()
+        cr.arc(w - r, r, r, -math.pi / 2, 0)
+        cr.arc(w - r, h - r, r, 0, math.pi / 2)
+        cr.arc(r, h - r, r, math.pi / 2, math.pi)
+        cr.arc(r, r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+        cr.fill()
+        self.shape_combine_region(Gdk.cairo_region_create_from_surface(surf))
 
     def on_key(self, _w, ev):
         if ev.keyval == Gdk.KEY_Escape:

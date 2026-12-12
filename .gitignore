@@ -2,7 +2,6 @@
 # CLEANUP.md is local-only scratch; excluded by the /* rule above and noted here for clarity
 !.gitignore
 !i3/
-!dunst/
 !flameshot/
 !polybar/
 !pavucontrol.ini
@@ -16,6 +15,11 @@
 !kitty/
 !dashboard/
 !notifyd/
+!brave-flags.conf
+!chrome-flags.conf
+!pipewire/
+!wireplumber/
+!speech-dispatcher/
 dashboard/__pycache__/
 !gtk-4.0/
 gtk-3.0/bookmarks

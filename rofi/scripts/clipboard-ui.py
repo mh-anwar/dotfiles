@@ -6,7 +6,9 @@ images with large previews. Type to search, Up/Down to move, Enter or
 click to copy (the window closes), Shift+Delete or the x removes an entry,
 Esc or clicking another window closes it. Running it again while it's open closes it (toggle).
 """
+import cairo
 import json
+import math
 import os
 import socket
 import subprocess
@@ -28,7 +30,7 @@ SOCK = "\0clipboard-ui-" + os.environ.get("USER", "u")
 CSS = b"""
 /* Popup card: rounded, opaque, light hairline edge (window corners outside it stay empty) */
 window.rounded { background: transparent; }
-.card { background: @window_bg_color; border: 1px solid alpha(white, 0.14); border-radius: 14px; }
+.card { background: @window_bg_color; border: 1px solid alpha(white, 0.14); border-radius: 10px; }
 /* Only layout bits: colours/fonts/buttons come from the system GTK theme
    (adw-gtk3-dark + ~/.config/gtk-3.0/gtk.css). */
 .meta { opacity: 0.6; font-size: 9pt; }
@@ -123,6 +125,10 @@ class Clipboard(Gtk.Window):
             self.set_visual(vis)
             self.set_app_paintable(True)
             self.get_style_context().add_class("rounded")
+        else:
+            self._shaped_size = (0, 0)
+            self.connect("size-allocate", self._apply_shape)
+            self.connect("realize", lambda *_: self._apply_shape(self, self.get_allocation()))
         card = Gtk.Box()
         card.get_style_context().add_class("card")
         self.add(card)
@@ -351,6 +357,23 @@ class Clipboard(Gtk.Window):
                 adj.set_value(a.y)
             elif a.y + a.height > adj.get_value() + adj.get_page_size():
                 adj.set_value(a.y + a.height - adj.get_page_size())
+
+    def _apply_shape(self, _w, alloc):
+        w, h = alloc.width, alloc.height
+        if w <= 1 or h <= 1 or (w, h) == self._shaped_size or not self.get_realized():
+            return
+        self._shaped_size = (w, h)
+        r = 10
+        surf = cairo.ImageSurface(cairo.FORMAT_A1, w, h)
+        cr = cairo.Context(surf)
+        cr.new_sub_path()
+        cr.arc(w - r, r, r, -math.pi / 2, 0)
+        cr.arc(w - r, h - r, r, 0, math.pi / 2)
+        cr.arc(r, h - r, r, math.pi / 2, math.pi)
+        cr.arc(r, r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+        cr.fill()
+        self.shape_combine_region(Gdk.cairo_region_create_from_surface(surf))
 
     def on_focus_out(self, *_):
         # Close when you click/switch to another window. Ignore the first

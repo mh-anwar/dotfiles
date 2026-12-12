@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Pick one Rofi-only background when the launcher opens.  Nothing remains
-# running after Rofi closes.
+# running after Rofi closes.  Uses cached 1200px baseline JPEGs (~100 KB)
+# instead of decoding multi-megabyte 4K originals on every launch.
 
 set -euo pipefail
 
 theme="$HOME/.config/rofi/launchers/type-6/style-1-dune.rasi"
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/rofi/wallpapers"
 wallpapers=(
     "$HOME/.config/i3/oldworm.jpg"
     "$HOME/.config/rofi/wallpapers/wp1817964-interstellar-wallpapers.jpg"
@@ -13,7 +15,18 @@ wallpapers=(
     "$HOME/.config/rofi/wallpapers/wp10466255-interstellar-4k-wallpapers.jpg"
     "$HOME/.config/rofi/wallpapers/heic1509a.jpg"
 )
-wallpaper="${wallpapers[RANDOM % ${#wallpapers[@]}]}"
+src="${wallpapers[RANDOM % ${#wallpapers[@]}]}"
+base="${src##*/}"
+cached="$cache_dir/${base%.*}.jpg"
+
+if [ ! -f "$cached" ] || [ "$src" -nt "$cached" ]; then
+    mkdir -p "$cache_dir"
+    if command -v magick >/dev/null 2>&1; then
+        magick "$src" -resize '1200x>' -strip -interlace none -quality 88 "$cached" 2>/dev/null || cached="$src"
+    else
+        cached="$src"
+    fi
+fi
 
 exec rofi -show-icons -show drun -theme "$theme" \
-    -theme-str "window { background-image: url(\"${wallpaper}\", width); }"
+    -theme-str "window { background-image: url(\"${cached}\", width); }"

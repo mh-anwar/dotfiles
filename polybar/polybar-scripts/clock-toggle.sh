@@ -1,14 +1,14 @@
 #!/bin/bash
 
 STATE="${XDG_CACHE_HOME:-$HOME/.cache}/polybar-clock"
-PIDFILE="${XDG_RUNTIME_DIR:-/tmp}/polybar-clock.pid"
+FIFO="${XDG_RUNTIME_DIR:-/tmp}/polybar-clock.fifo"
 
-if [ "$(cat "$STATE" 2>/dev/null)" = "seconds" ]; then
+mode="minute"
+[ -r "$STATE" ] && read -r mode < "$STATE"
+if [ "$mode" = "seconds" ]; then
     echo minute > "$STATE"
 else
     echo seconds > "$STATE"
 fi
 
-if [ -f "$PIDFILE" ]; then
-    kill -USR1 "$(cat "$PIDFILE")" 2>/dev/null
-fi
+[ -p "$FIFO" ] && { printf '\n' >&3; } 3<>"$FIFO" 2>/dev/null

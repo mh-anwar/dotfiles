@@ -7,6 +7,10 @@ strings; images are {"img": "<file>.png", "w": .., "h": ..} with the PNG
 in ~/.local/share/clipboard/img/. Copies from password managers
 (KeePassXC etc.) are skipped. Read by rofi/scripts/clipboard.py
 ($mod+c, the polybar clipboard icon, and the Clipboard tab in $mod+d).
+
+Also keeps the clipboard alive: when the app you copied from closes (or drops
+the selection), the last copied text/image is put back so paste still works.
+Never done after a password-manager copy, nor for anything not in the history.
 """
 import hashlib
 import json
@@ -18,7 +22,7 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gtk  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
 
 MAX = 100
 MAX_LEN = 200_000  # ignore giant text blobs
@@ -71,9 +75,19 @@ def push(entry):
     prune_images(items)
 
 
+# The entry currently on the clipboard (None after a secret / unsupported copy),
+# re-asserted if its owner goes away.
+last = None
+last_restore = 0.0
+
+
 def on_text(_clip, text):
+    global last
     if text and text.strip() and len(text) <= MAX_LEN:
         push(text)
+        last = text
+    else:
+        last = None
 
 
 def on_image(_clip, pixbuf):
@@ -86,16 +100,21 @@ def on_image(_clip, pixbuf):
         os.makedirs(IMG_DIR, mode=0o700, exist_ok=True)
         pixbuf.savev(path, "png", [], [])
         os.chmod(path, 0o600)
-    push({"img": name, "w": pixbuf.get_width(), "h": pixbuf.get_height(),
-          "t": int(time.time())})
+    entry = {"img": name, "w": pixbuf.get_width(), "h": pixbuf.get_height(),
+             "t": int(time.time())}
+    push(entry)
+    global last
+    last = entry
 
 
 clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
 
 
 def on_targets(_clip, atoms, _n=None):
+    global last
     names = {a.name() for a in (atoms or [])}
     if names & SECRET_HINTS:
+        last = None  # never restore anything over / after a password copy
         return
     has_text = bool(names & TEXT_TARGETS)
     has_image = any(n.startswith("image/") for n in names)
@@ -103,9 +122,43 @@ def on_targets(_clip, atoms, _n=None):
         clip.request_image(on_image)
     elif has_text:
         clip.request_text(on_text)
+    elif names:
+        last = None  # something we don't keep (files, rich-only data): leave it be
 
 
-def on_change(*_):
+def restore():
+    """Put `last` back on the clipboard (we become the owner). Our own ownership
+    change is then captured as a no-op, so this can't loop; also rate-limited."""
+    global last_restore
+    now = time.monotonic()
+    if last is None or now - last_restore < 1.0:
+        return
+    if not any(key(e) == key(last) for e in load()):
+        return  # removed from history (Alt+Delete / cleared): don't resurrect it
+    last_restore = now
+    if isinstance(last, dict):
+        try:
+            clip.set_image(GdkPixbuf.Pixbuf.new_from_file(os.path.join(IMG_DIR, last["img"])))
+        except GLib.Error:
+            return
+    else:
+        clip.set_text(last, -1)
+
+
+def check_empty():
+    def got(_clip, atoms, _n=None):
+        if not atoms:
+            restore()
+    clip.request_targets(got)
+    return False
+
+
+def on_change(_clip, event):
+    if event.owner is None or event.reason in (Gdk.OwnerChange.DESTROY, Gdk.OwnerChange.CLOSE):
+        # Owner closed / cleared the selection. Give the app a moment in case it
+        # hands it over itself, then restore only if it's really empty.
+        GLib.timeout_add(250, check_empty)
+        return
     clip.request_targets(on_targets)
 
 
